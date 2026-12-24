@@ -21,7 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
-use sqlx::{PgPool, Row, SqlitePool};
+// `AssertSqlSafe`: every SQL string passed to `Db` is built only from constants in this crate
+// (column lists, `?` → `$n` placeholder rewrite). All values go through bind parameters, so
+// no user input ever reaches the SQL text.
+use sqlx::{AssertSqlSafe, PgPool, Row, SqlitePool};
 
 /// A bind parameter for a query, backend-agnostic.
 #[derive(Debug, Clone)]
@@ -141,11 +144,15 @@ impl Db {
     pub async fn execute(&self, sql: &str, params: &[Val]) -> std::result::Result<(), sqlx::Error> {
         match self {
             Db::Sqlite(p) => {
-                bind_all!(sqlx::query(sql), params).execute(p).await?;
+                bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
+                    .execute(p)
+                    .await?;
             }
             Db::Postgres(p) => {
                 let sql = pg_sql(sql);
-                bind_all!(sqlx::query(&sql), params).execute(p).await?;
+                bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -158,13 +165,13 @@ impl Db {
         params: &[Val],
     ) -> std::result::Result<Option<DbRow>, sqlx::Error> {
         Ok(match self {
-            Db::Sqlite(p) => bind_all!(sqlx::query(sql), params)
+            Db::Sqlite(p) => bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
                 .fetch_optional(p)
                 .await?
                 .map(DbRow::Sqlite),
             Db::Postgres(p) => {
                 let sql = pg_sql(sql);
-                bind_all!(sqlx::query(&sql), params)
+                bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
                     .fetch_optional(p)
                     .await?
                     .map(DbRow::Postgres)
@@ -179,7 +186,7 @@ impl Db {
         params: &[Val],
     ) -> std::result::Result<Vec<DbRow>, sqlx::Error> {
         Ok(match self {
-            Db::Sqlite(p) => bind_all!(sqlx::query(sql), params)
+            Db::Sqlite(p) => bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
                 .fetch_all(p)
                 .await?
                 .into_iter()
@@ -187,7 +194,7 @@ impl Db {
                 .collect(),
             Db::Postgres(p) => {
                 let sql = pg_sql(sql);
-                bind_all!(sqlx::query(&sql), params)
+                bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
                     .fetch_all(p)
                     .await?
                     .into_iter()
@@ -205,13 +212,13 @@ impl Db {
     ) -> std::result::Result<i64, sqlx::Error> {
         Ok(match self {
             Db::Sqlite(p) => {
-                bind_all!(sqlx::query_scalar(sql), params)
+                bind_all!(sqlx::query_scalar(AssertSqlSafe(sql)), params)
                     .fetch_one(p)
                     .await?
             }
             Db::Postgres(p) => {
                 let sql = pg_sql(sql);
-                bind_all!(sqlx::query_scalar(&sql), params)
+                bind_all!(sqlx::query_scalar(AssertSqlSafe(sql)), params)
                     .fetch_one(p)
                     .await?
             }
@@ -226,15 +233,21 @@ impl Db {
     ) -> std::result::Result<Option<i64>, sqlx::Error> {
         Ok(match self {
             Db::Sqlite(p) => {
-                bind_all!(sqlx::query_scalar::<_, Option<i64>>(sql), params)
-                    .fetch_one(p)
-                    .await?
+                bind_all!(
+                    sqlx::query_scalar::<_, Option<i64>>(AssertSqlSafe(sql)),
+                    params
+                )
+                .fetch_one(p)
+                .await?
             }
             Db::Postgres(p) => {
                 let sql = pg_sql(sql);
-                bind_all!(sqlx::query_scalar::<_, Option<i64>>(&sql), params)
-                    .fetch_one(p)
-                    .await?
+                bind_all!(
+                    sqlx::query_scalar::<_, Option<i64>>(AssertSqlSafe(sql)),
+                    params
+                )
+                .fetch_one(p)
+                .await?
             }
         })
     }
@@ -247,13 +260,13 @@ impl Db {
     ) -> std::result::Result<Option<i64>, sqlx::Error> {
         Ok(match self {
             Db::Sqlite(p) => {
-                bind_all!(sqlx::query_scalar::<_, i64>(sql), params)
+                bind_all!(sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql)), params)
                     .fetch_optional(p)
                     .await?
             }
             Db::Postgres(p) => {
                 let sql = pg_sql(sql);
-                bind_all!(sqlx::query_scalar::<_, i64>(&sql), params)
+                bind_all!(sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql)), params)
                     .fetch_optional(p)
                     .await?
             }
@@ -268,13 +281,13 @@ impl Db {
     ) -> std::result::Result<Option<String>, sqlx::Error> {
         Ok(match self {
             Db::Sqlite(p) => {
-                bind_all!(sqlx::query_scalar::<_, String>(sql), params)
+                bind_all!(sqlx::query_scalar::<_, String>(AssertSqlSafe(sql)), params)
                     .fetch_optional(p)
                     .await?
             }
             Db::Postgres(p) => {
                 let sql = pg_sql(sql);
-                bind_all!(sqlx::query_scalar::<_, String>(&sql), params)
+                bind_all!(sqlx::query_scalar::<_, String>(AssertSqlSafe(sql)), params)
                     .fetch_optional(p)
                     .await?
             }
