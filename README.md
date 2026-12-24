@@ -34,18 +34,21 @@ kill-switch error stopped the data plane, and DAITA dropped every full-size pack
 ### Performance
 
 `scripts/netns-bench.sh` measures one TCP stream through the tunnel (release build,
-Intel Core Ultra 9 285H, network namespaces on one host):
+Intel Core Ultra 9 285H, network namespaces on one host, one 5-second run):
 
 | Transport | Throughput | RTT |
 |-----------|-----------:|----:|
-| No VPN (veth only) | 92 Gbit/s | 0.04 ms |
-| `plain` (standard WireGuard) | 1.6 Gbit/s | 0.3 ms |
-| `obfs` (anti-DPI) | 1.3 Gbit/s | 0.3 ms |
-| `quic` (looks like HTTP/3) | 1.1 Gbit/s | 0.3 ms |
-| `daita` (constant-rate cells) | 1.8 Mbit/s | 7.2 ms |
+| No VPN (veth only) | 90 Gbit/s | 0.04 ms |
+| `plain` (standard WireGuard) | 1.57 Gbit/s | 0.29 ms |
+| `obfs` (anti-DPI) | 1.21 Gbit/s | 0.30 ms |
+| `quic` (looks like HTTP/3) | 1.09 Gbit/s | 0.24 ms |
+| `daita` (constant-rate cells) | 1.8 Mbit/s | 8.3 ms |
 
 DAITA is slow by design. It sends a fixed-size cell at a fixed rate, so an observer
 cannot see bursts. The default rate is approximately 2.3 Mbit/s.
+
+The project page on the portfolio site is
+[mcgale.dev: Oxide VPN](https://chrismcgale.github.io/projects/oxide-vpn.html).
 
 ## Features
 
