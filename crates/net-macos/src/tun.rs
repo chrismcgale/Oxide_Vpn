@@ -75,7 +75,9 @@ impl TunDevice {
         let name = read_ifname(fd)?;
         set_nonblocking(fd)?;
         Ok(TunDevice {
-            fd: AsyncFd::new(owned)?,
+            // SAFETY: `owned` is an `OwnedFd`: it owns a valid open fd and returns the same fd for its
+            // whole lifetime, which is the contract of `AsyncFd::register`.
+            fd: unsafe { AsyncFd::register(owned)? },
             name,
         })
     }
