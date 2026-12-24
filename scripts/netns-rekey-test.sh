@@ -18,8 +18,8 @@
 #   * both logs show the rotation happening (client "rotated the post-quantum PSK",
 #     server "rotating PSK for a peer").
 #
-# NOTE: authored on a Linux box WITHOUT root; NOT run by its author. Run it on a real host to
-# confirm the live poll-window convergence.  Requires root (CAP_NET_ADMIN).
+# Live-verified under root (2026-07-29 and 2026-12-23); CI runs it on every push. Run it
+# locally to watch the poll-window convergence.  Requires root (CAP_NET_ADMIN).
 #   sudo bash scripts/netns-rekey-test.sh
 set -euo pipefail
 
