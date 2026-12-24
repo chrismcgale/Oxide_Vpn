@@ -1,4 +1,31 @@
-# Handoff — next work: smaller Wave-2/3 items
+# Handoff
+
+> **Current status (2026-12-23, revival).** All work is on `rearchitect-wireguard`; `main`
+> has only the first README commit. 186 tests, clippy `-D` clean, cargo-deny clean, all 8
+> netns scripts PASS under root, plus a new kernel-WireGuard interop test (runs in CI) and
+> `scripts/netns-bench.sh`. The revival fixed 7 RUSTSEC advisories and a critical DAITA MTU
+> bug (see the SKILL changelog, 2026-12-23). The sections below this block are history.
+
+## Next work (ranked by value)
+1. **Real deployment.** Run `oxide-serverd` + control plane on a VPS; use it daily from
+   this laptop; prove the exit with `curl ifconfig.co`. Removes the README limit "only in
+   test environments".
+2. **DAITA usability.** The default is about 2.3 Mbit/s (1440 B every 5 ms), and the queue
+   holds 1024 cells, which is about 5 s of delay (bufferbloat: TCP times out). Cap the
+   queue by time (about 200 ms), and let the rate follow demand inside a padding budget
+   (the maybenot model) instead of a fixed ceiling. Measure with `netns-bench.sh`.
+3. **Data-plane throughput.** 1.6 Gbit/s on one stream. Batch UDP I/O (`recvmmsg` and
+   `sendmmsg`, UDP GSO and GRO), and use a multi-queue TUN with one worker per queue.
+   Compare against kernel WireGuard in `netns-bench.sh` (needs the `wireguard` module).
+4. **Fuzzing.** `cargo-fuzz` targets for every parser that reads untrusted bytes: obfs
+   decode, the QUIC Initial authentication, `parse_recv_index`, DAITA cell decode, and the
+   control-plane JSON. Add a short fuzz run to CI.
+5. **Presentation.** Merge to `main`, add a LICENSE, set the GitHub description and
+   topics, attach release binaries, and record the TUI (asciinema) for the README.
+
+---
+
+## Archive: Wave-2/3 handoff (2026-07-23)
 
 > **Purpose.** Pick up 5 self-contained items after a context clear: **2E** receiver-index
 > demux, **2F** nft-via-netlink, **2G** WG-over-IPv6, **3D** split tunnelling, **3E** "new
