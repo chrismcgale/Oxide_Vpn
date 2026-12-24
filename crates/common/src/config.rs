@@ -193,8 +193,22 @@ pub struct InterfaceConfig {
 impl InterfaceConfig {
     pub const DEFAULT_MTU: u32 = 1420;
 
+    /// The largest tunnel MTU that fits one DAITA cell: a full inner packet plus WireGuard's
+    /// 32-byte data overhead (16 header + 16 AEAD tag; boringtun does not pad) must fit in
+    /// `oxide_daita::max_payload(DEFAULT_CELL_SIZE)` = 1440 - 3 = 1437 bytes. A larger packet
+    /// is dropped by the shaper, so with the old 1420 MTU every full-size TCP segment was
+    /// lost and bulk TCP stalled. wg-core has a test that keeps this in step with the cell.
+    pub const DAITA_MAX_MTU: u32 = 1405;
+
+    /// The tunnel MTU: the configured value (default 1420), clamped to
+    /// [`Self::DAITA_MAX_MTU`] when DAITA is on.
     pub fn mtu(&self) -> u32 {
-        self.mtu.unwrap_or(Self::DEFAULT_MTU)
+        let mtu = self.mtu.unwrap_or(Self::DEFAULT_MTU);
+        if self.daita {
+            mtu.min(Self::DAITA_MAX_MTU)
+        } else {
+            mtu
+        }
     }
 
     /// The effective transport kind, applying the backward-compatible rule that a config
@@ -287,6 +301,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daita_clamps_the_mtu_to_fit_a_cell() {
+        let base = r#"
+            [interface]
+            private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            address = "10.8.0.2/24"
+            obfuscation_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            transport = "obfs"
+            EXTRA
+            [[peer]]
+            public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            allowed_ips = ["10.8.0.0/24"]
+        "#;
+        let mtu = |extra: &str| {
+            Config::from_toml_str(&base.replace("EXTRA", extra))
+                .unwrap()
+                .interface
+                .mtu()
+        };
+        assert_eq!(mtu(""), 1420, "no DAITA: default MTU");
+        assert_eq!(mtu("daita = true"), InterfaceConfig::DAITA_MAX_MTU);
+        assert_eq!(mtu("daita = true\nmtu = 1280"), 1280, "a lower MTU is kept");
+        assert_eq!(
+            mtu("daita = true\nmtu = 1500"),
+            InterfaceConfig::DAITA_MAX_MTU
+        );
+    }
 
     #[test]
     fn parses_server_config() {

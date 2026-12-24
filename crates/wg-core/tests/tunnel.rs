@@ -469,6 +469,79 @@ async fn tunnel_works_with_daita_shaping() {
 }
 
 #[tokio::test]
+async fn daita_carries_a_full_mtu_packet() {
+    // Regression (2026-12-23): with DAITA on, the tunnel MTU stayed at 1420, but a 1420-byte
+    // packet + 32 bytes of WireGuard overhead does not fit a 1437-byte cell payload. The
+    // shaper dropped every full-size packet, so pings worked and bulk TCP got 0 bytes through.
+    // `InterfaceConfig::mtu()` now clamps to DAITA_MAX_MTU. Pin that constant from both sides:
+    // a DAITA_MAX_MTU packet must cross, and one byte more must not.
+    use oxide_common::config::InterfaceConfig;
+    let max_mtu = InterfaceConfig::DAITA_MAX_MTU as usize;
+    let obfs_key = [0x5a; 32];
+    let cell_size = oxide_daita::DEFAULT_CELL_SIZE;
+    let slot = Duration::from_millis(2);
+
+    let server_priv = generate_secret();
+    let server_pub = public_from_secret(&server_priv);
+    let client_priv = generate_secret();
+    let client_pub = public_from_secret(&client_priv);
+    let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_udp.local_addr().unwrap();
+    let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let (server_tun, _srv_inject, mut srv_capture) = MockTun::pair();
+    let server = Engine::build(
+        &server_priv,
+        vec![PeerParams {
+            public_key: client_pub,
+            preshared_key: None,
+            endpoint: None,
+            allowed_ips: vec!["10.8.0.2/32".parse().unwrap()],
+            persistent_keepalive: None,
+        }],
+        Transport::obfuscated(server_udp, obfs_key),
+        server_tun,
+    )
+    .with_daita(Daita::framing(cell_size));
+
+    let (client_tun, client_inject, _cli_capture) = MockTun::pair();
+    let client = Engine::build(
+        &client_priv,
+        vec![PeerParams {
+            public_key: server_pub,
+            preshared_key: None,
+            endpoint: Some(server_addr),
+            allowed_ips: vec!["10.8.0.0/24".parse().unwrap()],
+            persistent_keepalive: Some(5),
+        }],
+        Transport::obfuscated(client_udp, obfs_key),
+        client_tun,
+    )
+    .with_daita(Daita::shaping(cell_size, slot));
+
+    tokio::spawn(server.run());
+    tokio::spawn(client.run());
+
+    let (src, dst) = (Ipv4Addr::new(10, 8, 0, 2), Ipv4Addr::new(10, 8, 0, 1));
+    let full = ipv4_packet(src, dst, &vec![0xab; max_mtu - 20]);
+    assert_eq!(full.len(), max_mtu);
+    client_inject.send(full.clone()).unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(10), srv_capture.recv())
+        .await
+        .expect("a DAITA_MAX_MTU packet must cross the DAITA tunnel")
+        .expect("server tun channel closed");
+    assert_eq!(received, full);
+
+    let too_big = ipv4_packet(src, dst, &vec![0xcd; max_mtu - 20 + 1]);
+    client_inject.send(too_big).unwrap();
+    let leaked = tokio::time::timeout(Duration::from_millis(500), srv_capture.recv()).await;
+    assert!(
+        leaked.is_err(),
+        "DAITA_MAX_MTU is not tight: a packet one byte larger still fit in a cell"
+    );
+}
+
+#[tokio::test]
 async fn daita_counts_cover_and_real() {
     // The runtime DAITA counters (EngineStats) reflect the defence actually running: the
     // shaping client emits cover cells on idle slots and a real cell for a datagram, and the
