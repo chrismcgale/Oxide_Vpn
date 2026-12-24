@@ -56,6 +56,22 @@ else
     echo "  key derivation matches stock wg pubkey: FAIL ✗"; RC=1
 fi
 
+# Give a private key to `wg set`. Ubuntu's AppArmor profile for `wg` blocks reads from /tmp
+# ("fopen: Permission denied" in CI), so pass the key on stdin first, and if that is also
+# blocked, use a temporary file under /etc/wireguard (which the profile permits).
+wg_set_key() { # <ns> <ifname> <privkey-file>
+    local ns=$1 ifn=$2 key=$3
+    if ip netns exec "$ns" wg set "$ifn" private-key /dev/stdin < "$key" 2>/dev/null; then
+        return 0
+    fi
+    local etc
+    mkdir -p /etc/wireguard
+    etc=$(mktemp -d /etc/wireguard/oxide-test.XXXXXX)
+    install -m 600 "$key" "$etc/k"
+    ip netns exec "$ns" wg set "$ifn" private-key "$etc/k"
+    rm -rf "$etc"
+}
+
 fresh_namespaces() {
     for ns in "$CLI" "$SRV"; do ip netns del "$ns" 2>/dev/null || true; done
     ip netns add "$CLI"; ip netns add "$SRV"
@@ -71,7 +87,8 @@ fresh_namespaces() {
 kernel_wg() {
     local ns=$1 ifn=$2 key=$3 addr=$4 port=$5 ppub=$6 pallowed=$7 pend=$8
     ip -n "$ns" link add "$ifn" type wireguard
-    local args=(private-key "$key")
+    wg_set_key "$ns" "$ifn" "$key"
+    local args=()
     [ -n "$port" ] && args+=(listen-port "$port")
     args+=(peer "$ppub" allowed-ips "$pallowed" persistent-keepalive 25)
     [ -n "$pend" ] && args+=(endpoint "$pend")
