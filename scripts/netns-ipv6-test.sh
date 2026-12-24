@@ -70,15 +70,15 @@ for ns in "$CLI" "$SRV"; do ip -n "$ns" link set lo up; done
 # Ensure IPv6 is enabled on the veths, then address them.
 ip netns exec "$CLI" sysctl -qw net.ipv6.conf.veth-cs.disable_ipv6=0
 ip netns exec "$SRV" sysctl -qw net.ipv6.conf.veth-sc.disable_ipv6=0
-ip -n "$CLI" addr add fd00:50::2/64 dev veth-cs
-ip -n "$SRV" addr add fd00:50::1/64 dev veth-sc
+ip -n "$CLI" addr add fd00:50::2/64 dev veth-cs nodad
+ip -n "$SRV" addr add fd00:50::1/64 dev veth-sc nodad
 ip -n "$CLI" link set veth-cs up
 ip -n "$SRV" link set veth-sc up
 # Wait out IPv6 DAD so the addresses leave "tentative" before we bind/dial.
 sleep 2
 
 echo "== underlay reachability (v6) =="
-if ip netns exec "$CLI" ping6 -c 2 -W 2 fd00:50::1 >/dev/null 2>&1; then
+if ip netns exec "$CLI" ping -6 -c 2 -W 2 fd00:50::1 >/dev/null 2>&1; then
     echo "  v6 underlay: PASS ✓"
 else
     echo "  v6 underlay: FAIL ✗ (veth/DAD problem, not the VPN)"; exit 1
