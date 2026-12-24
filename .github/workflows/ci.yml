@@ -36,15 +36,28 @@ jobs:
           command: check advisories bans sources
 
   netns:
-    name: live tunnel (network namespaces, root)
+    name: live ${{ matrix.script }} (root)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        script:
+          - netns-test
+          - netns-classic-test
+          - netns-split-test
+          - netns-fulltunnel-test
+          - netns-reconnect-test
+          - netns-newidentity-test
+          - netns-ipv6-test
+          - netns-rekey-test
+          - netns-interop-test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install networking tools
-        run: sudo apt-get update && sudo apt-get install -y nftables iproute2 iputils-ping
-      - name: Build daemons
-        run: cargo build -p oxide-serverd -p oxide-client
-      - name: Run end-to-end tunnel test as root
-        run: sudo -E env "PATH=$PATH" OXIDE_SKIP_BUILD=1 bash scripts/netns-test.sh
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2 iputils-ping curl wireguard-tools
+      - name: Build daemons + control plane
+        run: cargo build -p oxide-serverd -p oxide-client -p oxide-control-plane
+      - name: Run ${{ matrix.script }} as root
+        run: sudo -E env "PATH=$PATH" OXIDE_SKIP_BUILD=1 bash scripts/${{ matrix.script }}.sh
