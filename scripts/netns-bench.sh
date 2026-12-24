@@ -97,15 +97,31 @@ EOF
     sleep 3
 }
 
+# Give a private key to `wg set`. Ubuntu's AppArmor profile for `wg` blocks reads from /tmp
+# ("fopen: Permission denied" in CI), so pass the key on stdin first, and if that is also
+# blocked, use a temporary file under /etc/wireguard (which the profile permits).
+wg_set_key() { # <ns> <ifname> <privkey-file>
+    local ns=$1 ifn=$2 key=$3
+    if ip netns exec "$ns" wg set "$ifn" private-key /dev/stdin < "$key" 2>/dev/null; then
+        return 0
+    fi
+    local etc
+    mkdir -p /etc/wireguard
+    etc=$(mktemp -d /etc/wireguard/oxide-test.XXXXXX)
+    install -m 600 "$key" "$etc/k"
+    ip netns exec "$ns" wg set "$ifn" private-key "$etc/k"
+    rm -rf "$etc"
+}
+
 start_kernel_wg() {
     umask 077
     echo "$SPRIV" > "$DIR/s.key"; echo "$CPRIV" > "$DIR/c.key"
     ip -n "$SRV" link add wg0 type wireguard 2>/dev/null || return 1
     ip -n "$CLI" link add wg0 type wireguard
-    ip netns exec "$SRV" wg set wg0 private-key "$DIR/s.key" listen-port 51820 \
-        peer "$CPUB" allowed-ips 10.8.0.2/32
-    ip netns exec "$CLI" wg set wg0 private-key "$DIR/c.key" \
-        peer "$SPUB" allowed-ips 10.8.0.0/24 endpoint 10.50.0.1:51820
+    wg_set_key "$SRV" wg0 "$DIR/s.key"
+    wg_set_key "$CLI" wg0 "$DIR/c.key"
+    ip netns exec "$SRV" wg set wg0 listen-port 51820 peer "$CPUB" allowed-ips 10.8.0.2/32
+    ip netns exec "$CLI" wg set wg0 peer "$SPUB" allowed-ips 10.8.0.0/24 endpoint 10.50.0.1:51820
     ip -n "$SRV" addr add 10.8.0.1/24 dev wg0; ip -n "$SRV" link set wg0 mtu 1420 up
     ip -n "$CLI" addr add 10.8.0.2/24 dev wg0; ip -n "$CLI" link set wg0 mtu 1420 up
 }
