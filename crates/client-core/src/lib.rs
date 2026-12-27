@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 
 use oxide_common::api::RegisterDeviceResponse;
 use oxide_common::killswitch::PermittedEndpoint;
-use oxide_common::{keys, InterfaceConfig, PublicKey, SecretKey, TransportKind};
+use oxide_common::{keys, secret_file, InterfaceConfig, PublicKey, SecretKey, TransportKind};
 use oxide_control_client::ControlClient;
 use oxide_net::{bring_up_interface, dns, killswitch, netlink, Netlink, TunDevice};
 use oxide_wg_core::{Daita, Engine, EngineHandle, MimicTransport, PeerParams, Transport};
@@ -1060,31 +1060,17 @@ pub fn load_or_create_key(path: &Path) -> Result<SecretKey> {
         return text.trim().parse().context("parsing device key");
     }
     let key = keys::generate_secret();
-    std::fs::write(path, key.to_base64())
+    secret_file::write(path, key.to_base64().as_bytes())
         .with_context(|| format!("writing key file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
     info!(path = %path.display(), "generated new device key");
     Ok(key)
 }
 
 /// Generate a fresh device key and **atomically** replace the key file (0600), returning the
-/// new key. Written to a sibling temp file then renamed, so a crash never leaves a truncated
-/// key. Used by "new identity" to make each session cryptographically unlinkable from the last.
+/// new key. A crash never leaves a truncated key (see [`secret_file::write`]). Used by "new identity" to make each session cryptographically unlinkable from the last.
 pub fn rotate_device_key(path: &Path) -> Result<SecretKey> {
     let key = keys::generate_secret();
-    let tmp = path.with_extension("key.tmp");
-    std::fs::write(&tmp, key.to_base64())
-        .with_context(|| format!("writing new key file {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)
+    secret_file::write(path, key.to_base64().as_bytes())
         .with_context(|| format!("replacing key file {}", path.display()))?;
     info!(path = %path.display(), "rotated device key (new identity)");
     Ok(key)
