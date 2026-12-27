@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# Leak and failover verification: capture on the client's underlay, and fail on any packet that
+# is not permitted, IPv4 or IPv6.
+#
+#   1. Kill switch + failover. The client uses server A. A dies (kill -9). The client must reach
+#      the "internet" again through server B with the same device key. From the start of the kill
+#      switch to the end, only WireGuard to A or B and HTTP to the control plane may leave.
+#   2. Deliberate disconnect. SIGTERM removes the kill switch and restores the routes.
+#   3. No kill switch. The tunnel carries only IPv4, and the host has working IPv6. No IPv6
+#      packet to the "internet" may leave.
+#   4. mimic (TCP) + kill switch. The client connects. When the server dies, the client process
+#      stays alive, the kill switch stays active, and nothing leaks.
+#
+# Before the client starts, a control capture must SEE the test traffic on both families. If it
+# does not, the test cannot detect a leak and it fails.
+#
+# Topology: a router namespace joins all others. It also hosts the control plane (10.73.0.1).
+#
+#   oxide-cli --10.70.0.0/24, fd00:70::/64-- oxide-rtr --10.71.0.0/24-- oxide-srva (wg)
+#                                               |  \-----10.72.0.0/24-- oxide-srvb (wg)
+#                                               |   \----10.74.0.0/24-- oxide-srvm (mimic)
+#                                               \--10.60.0.0/24, fd00:60::/64-- oxide-net
+#
+# WireGuard finds a dead peer after 150 s, so the test takes approximately 5 minutes.
+# Requires root, tcpdump, nft, curl and python3.  Run:  sudo bash scripts/netns-leak-test.sh
+set -euo pipefail
+
+CLI=oxide-cli RTR=oxide-rtr NET=oxide-net
+ALL_NS="$CLI $RTR $NET oxide-srva oxide-srvb oxide-srvm"
+DIR=$(mktemp -d)
+BIN=target/debug
+CP_IP=10.73.0.1
+CPURL="http://$CP_IP:8080"
+NET4=10.60.0.2 NET6=fd00:60::2
+declare -A SRV_IP=([a]=10.71.0.2 [b]=10.72.0.2 [m]=10.74.0.2)
+declare -A SRV_PID=()
+CLI_PID="" CAP_PID="" GEN_PID="" CP_PID="" ECHO_PID=""
+RC=0
+
+pass() { echo "  $1: PASS ✓"; }
+fail() { echo "  $1: FAIL ✗"; RC=1; }
+
+cleanup() {
+    set +e
+    for pid in "$CLI_PID" "$CAP_PID" "$GEN_PID" "$CP_PID" "$ECHO_PID" "${SRV_PID[@]}"; do
+        [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+    done
+    for ns in $ALL_NS; do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null
+        ip netns del "$ns" 2>/dev/null
+    done
+    rm -rf "$DIR"
+}
+trap cleanup EXIT
+
+if [ -z "${OXIDE_SKIP_BUILD:-}" ]; then
+    echo "== building =="
+    ( . "$HOME/.cargo/env" 2>/dev/null; cargo build -p oxide-serverd -p oxide-client -p oxide-control-plane )
+fi
+SERVERD="$PWD/$BIN/oxide-serverd"
+CLIENT="$PWD/$BIN/oxide-client"
+CP_BIN="$PWD/$BIN/oxide-control-plane"
+DB="$DIR/cp.db"
+
+# Wait until file $1 has a line that matches $2, for $3 seconds. Colour codes are removed.
+wait_log() {
+    for _ in $(seq 1 "$3"); do
+        sed -E 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null | grep -qE "$2" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# The source address that the internet host sees, or nothing.
+exit_ip() { ip netns exec "$CLI" curl -s --max-time 3 "http://$NET4:9000" || true; }
+
+# Wait until the internet host sees source address $1, for $2 tries.
+wait_exit_ip() {
+    for _ in $(seq 1 "$2"); do
+        [ "$(exit_ip)" = "$1" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+echo "== namespaces + veths (dual stack) =="
+for ns in $ALL_NS; do ip netns del "$ns" 2>/dev/null || true; done
+for ns in $ALL_NS; do ip netns add "$ns"; ip -n "$ns" link set lo up; done
+# link <namespace> <router interface> <IPv4 /24 prefix>
+link() {
+    ip link add eth0 netns "$1" type veth peer name "$2" netns "$RTR"
+    ip -n "$1" addr add "$3.2/24" dev eth0
+    ip -n "$RTR" addr add "$3.1/24" dev "$2"
+    ip -n "$1" link set eth0 up
+    ip -n "$RTR" link set "$2" up
+    ip -n "$1" route add default via "$3.1"
+}
+link "$CLI" to-cli 10.70.0
+link oxide-srva to-srva 10.71.0
+link oxide-srvb to-srvb 10.72.0
+link oxide-srvm to-srvm 10.74.0
+link "$NET" to-net 10.60.0
+ip -n "$RTR" addr add "$CP_IP/32" dev lo
+ip netns exec "$RTR" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+for spec in "$CLI to-cli fd00:70" "$NET to-net fd00:60"; do
+    read -r ns rif prefix <<<"$spec"
+    ip -n "$ns" addr add "$prefix::2/64" dev eth0 nodad
+    ip -n "$RTR" addr add "$prefix::1/64" dev "$rif" nodad
+    ip -n "$ns" -6 route add default via "$prefix::1"
+done
+sleep 2
+
+echo "== 'internet' host that echoes the caller's address =="
+ip netns exec "$NET" python3 -c '
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+        self.wfile.write(self.client_address[0].encode())
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 9000), H).serve_forever()
+' >"$DIR/echo.log" 2>&1 &
+ECHO_PID=$!
+
+echo "== control plane + servers a, b (WireGuard) and m (mimic) =="
+OBFS=$("$SERVERD" genkey)
+for id in a b m; do
+    PRIV=$("$SERVERD" genkey); PUB=$(echo "$PRIV" | "$SERVERD" pubkey)
+    port=51820; extra=(); stealth=""
+    if [ "$id" = m ]; then
+        # Not a candidate for automatic selection in part 1: it has its own country.
+        port=443; extra=(--transport mimic --obfuscation-key "$OBFS" --country XM)
+        stealth=$'transport = "mimic"\nobfuscation_key = "'"$OBFS"'"'
+    else
+        extra=(--country XA)
+    fi
+    third=$(( $(printf '%d' "'$id") - 96 + 80 ))
+    "$CP_BIN" --db "$DB" add-server --id "$id" --public-key "$PUB" \
+        --endpoint "${SRV_IP[$id]}:$port" --cidr "10.$third.0.0/24" "${extra[@]}" >"$DIR/add.log"
+    TOKEN=$(awk '/auth_token:/{print $NF}' "$DIR/add.log")
+    cat >"$DIR/$id.toml" <<TOML
+[interface]
+private_key = "$PRIV"
+address = "10.$third.0.1/24"
+listen_port = $port
+$stealth
+[nat]
+egress = "eth0"
+[control_plane]
+url = "$CPURL"
+server_id = "$id"
+token = "$TOKEN"
+poll_interval_secs = 5
+TOML
+done
+ip netns exec "$RTR" env RUST_LOG=warn "$CP_BIN" --db "$DB" serve --listen "$CP_IP:8080" \
+    >"$DIR/cp.log" 2>&1 &
+CP_PID=$!
+sleep 1
+for id in a b m; do
+    ip netns exec "oxide-srv$id" env RUST_LOG=info "$SERVERD" up --config "$DIR/$id.toml" \
+        >"$DIR/srv$id.log" 2>&1 &
+    SRV_PID[$id]=$!
+done
+sleep 2
+ACCT=$(ip netns exec "$CLI" "$CLIENT" account --control-plane "$CPURL" | tr -dc '0-9')
+
+# Test traffic: UDP to the internet host on both families and, with "onlink", also to the
+# gateway, which is reachable with no default route.
+start_traffic() {
+    ip netns exec "$CLI" bash -c '
+        while :; do
+            for dst in "$@"; do echo leak >"/dev/udp/$dst/9"; done 2>/dev/null
+            sleep 0.2
+        done' _ "$NET4" "$NET6" ${1:+10.70.0.1 fd00:70::1} &
+    GEN_PID=$!
+}
+stop_traffic() { kill "$GEN_PID" 2>/dev/null || true; wait "$GEN_PID" 2>/dev/null || true; GEN_PID=""; }
+
+# Capture the packets that the client sends on the underlay (router side, inbound).
+start_capture() {
+    ip netns exec "$RTR" tcpdump -i to-cli -n -Q in -U -w "$1" 2>"$DIR/tcpdump.log" &
+    CAP_PID=$!
+    wait_log "$DIR/tcpdump.log" "listening on" 10
+}
+stop_capture() { sleep 1; kill -TERM "$CAP_PID"; wait "$CAP_PID" 2>/dev/null || true; CAP_PID=""; }
+count() { tcpdump -n -r "$1" "$2" 2>/dev/null | wc -l; }
+
+WG_A="(src host 10.70.0.2 and udp and dst host ${SRV_IP[a]} and dst port 51820)"
+WG_B="(src host 10.70.0.2 and udp and dst host ${SRV_IP[b]} and dst port 51820)"
+MIMIC="(src host 10.70.0.2 and tcp and dst host ${SRV_IP[m]} and dst port 443)"
+API="(src host 10.70.0.2 and tcp and dst host $CP_IP and dst port 8080)"
+
+# assert_only <pcap> <permitted filter> <name>
+assert_only() {
+    local bad
+    bad=$(count "$1" "not (arp or $2)")
+    if [ "$bad" = 0 ]; then
+        pass "$3 (0 other packets)"
+    else
+        fail "$3 ($bad packets that are not permitted)"
+        tcpdump -n -r "$1" "not (arp or $2)" 2>/dev/null | head -20 | sed 's/^/    /'
+    fi
+}
+
+start_client() { # start_client <log> <args...>
+    local log=$1; shift
+    ip netns exec "$CLI" env RUST_LOG=info "$CLIENT" connect --control-plane "$CPURL" \
+        --account "$ACCT" --key-file "$DIR/device.key" "$@" >"$log" 2>&1 &
+    CLI_PID=$!
+}
+stop_client() { kill -TERM "$CLI_PID" 2>/dev/null || true; wait "$CLI_PID" 2>/dev/null || true; CLI_PID=""; }
+ks_active() { ip netns exec "$CLI" nft list table inet oxide-ks 2>/dev/null | grep -q "policy drop"; }
+
+echo
+echo "== 0. control: without a VPN the capture sees the test traffic =="
+start_capture "$DIR/0.pcap"; start_traffic onlink; sleep 3; stop_traffic; stop_capture
+if [ "$(count "$DIR/0.pcap" "udp dst port 9 and dst host $NET4")" -gt 0 ] &&
+   [ "$(count "$DIR/0.pcap" "ip6 and udp dst port 9 and dst host $NET6")" -gt 0 ]; then
+    pass "IPv4 and IPv6 leaks are detectable"
+else
+    fail "IPv4 and IPv6 leaks are detectable"
+fi
+
+echo
+echo "== 1. kill switch + failover from one server to the other =="
+start_client "$DIR/cli1.log" --country XA --kill-switch
+if ! wait_log "$DIR/cli1.log" "kill switch enabled; it stays active" 15; then
+    fail "the kill switch started"; cat "$DIR/cli1.log"; exit 1
+fi
+start_capture "$DIR/1.pcap"; start_traffic onlink
+# Wait for the first tunnel, then find the server that it uses.
+FIRST=""
+for _ in $(seq 1 40); do
+    case "$(exit_ip)" in
+        "${SRV_IP[a]}") FIRST=a; SECOND=b; break ;;
+        "${SRV_IP[b]}") FIRST=b; SECOND=a; break ;;
+    esac
+    sleep 1
+done
+if [ -z "$FIRST" ]; then
+    fail "the first tunnel carries traffic"; cat "$DIR/cli1.log"; exit 1
+fi
+pass "the first tunnel carries traffic (server $FIRST)"
+kill -9 "${SRV_PID[$FIRST]}"; unset "SRV_PID[$FIRST]"
+echo "  killed server $FIRST; waiting for the failover (up to 300 s) ..."
+if wait_exit_ip "${SRV_IP[$SECOND]}" 75; then
+    pass "traffic continues through server $SECOND with the same key"
+else
+    fail "traffic continues through server $SECOND with the same key"
+fi
+if ks_active; then pass "the kill switch is still active"; else fail "the kill switch is still active"; fi
+stop_traffic; stop_capture
+assert_only "$DIR/1.pcap" "$WG_A or $WG_B or $API" "no leak from start to failover"
+if [ "$(count "$DIR/1.pcap" "$WG_A")" -gt 0 ] && [ "$(count "$DIR/1.pcap" "$WG_B")" -gt 0 ]; then
+    pass "the capture has WireGuard packets to both servers"
+else
+    fail "the capture has WireGuard packets to both servers"
+fi
+
+echo
+echo "== 2. a deliberate disconnect restores the host =="
+stop_client
+if ks_active; then fail "the kill switch is removed"; else pass "the kill switch is removed"; fi
+if wait_exit_ip 10.70.0.2 5; then pass "direct IPv4 works again"; else fail "direct IPv4 works again"; fi
+if ip netns exec "$CLI" ping -6 -c 1 -W 2 "$NET6" >/dev/null 2>&1; then
+    pass "direct IPv6 works again"
+else
+    fail "direct IPv6 works again"
+fi
+
+echo
+echo "== 3. no kill switch: IPv6 does not go around the IPv4 tunnel =="
+start_client "$DIR/cli3.log" --server "$SECOND"
+if wait_exit_ip "${SRV_IP[$SECOND]}" 30; then pass "tunnel up"; else fail "tunnel up"; fi
+start_capture "$DIR/3.pcap"; start_traffic; sleep 5; stop_traffic; stop_capture
+# Neighbour discovery and multicast on the local link are not a leak. All else must be the tunnel.
+ND="(icmp6 and (ip6[40] = 135 or ip6[40] = 136)) or (ip6 and dst net ff02::/16)"
+assert_only "$DIR/3.pcap" "$WG_A or $WG_B or $API or $ND" "no IPv4 or IPv6 leak"
+stop_client
+
+echo
+echo "== 4. mimic (TCP) with the kill switch, then a dead server =="
+start_client "$DIR/cli4.log" --server m --kill-switch
+if ! wait_log "$DIR/cli4.log" "kill switch enabled; it stays active" 15; then
+    fail "the kill switch started"; cat "$DIR/cli4.log"; exit 1
+fi
+start_capture "$DIR/4.pcap"; start_traffic onlink
+if wait_exit_ip "${SRV_IP[m]}" 30; then
+    pass "mimic connects with the kill switch"
+else
+    fail "mimic connects with the kill switch"
+fi
+kill -9 "${SRV_PID[m]}"; unset "SRV_PID[m]"
+if wait_log "$DIR/cli4.log" "link dropped; reconnecting" 30; then
+    pass "a closed stream leads to a reconnect"
+else
+    fail "a closed stream leads to a reconnect"
+fi
+sleep 5
+if kill -0 "$CLI_PID" 2>/dev/null; then pass "the client is still alive"; else fail "the client is still alive"; fi
+if ks_active; then pass "the kill switch is still active"; else fail "the kill switch is still active"; fi
+stop_traffic; stop_capture
+assert_only "$DIR/4.pcap" "$MIMIC or $API" "no leak before and after the server died"
+stop_client
+
+if [ $RC -ne 0 ]; then
+    for log in cp srva srvb srvm cli1 cli3 cli4; do
+        echo "== $log log (end) =="; tail -40 "$DIR/$log.log" 2>/dev/null || true
+    done
+fi
+echo
+if [ $RC -eq 0 ]; then
+    echo "RESULT: PASS ✓  failover works, and only permitted packets left the client."
+else
+    echo "RESULT: FAIL ✗  (see above)"
+fi
+exit $RC

@@ -12,6 +12,7 @@ oxide-common = { path = "../common" }
 oxide-client-core = { path = "../client-core" }
 oxide-wg-core = { path = "../wg-core" }
 oxide-net = { path = "../net" }
+oxide-control-client = { path = "../control-client" }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }

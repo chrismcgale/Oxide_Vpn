@@ -4,8 +4,10 @@
 //! (fetching its peer list). Thin wrapper over `reqwest` returning the shared DTOs
 //! from [`oxide_common::api`].
 
+use std::net::SocketAddr;
+
 use anyhow::{bail, Context, Result};
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 
 use oxide_common::api::{
     AdminAddServerRequest, AdminAddServerResponse, AdminOverview, AdminServerInfo,
@@ -27,6 +29,38 @@ impl ControlClient {
             base: base_url.trim_end_matches('/').to_string(),
             http: reqwest::Client::new(),
         }
+    }
+
+    /// A client that connects to `addrs` and does no DNS lookup for the control-plane host. The
+    /// kill switch blocks DNS outside the tunnel, so a reconnect must not need it. TLS still
+    /// checks the host name in `base_url`. An empty `addrs` gives the same client as [`Self::new`].
+    pub fn pinned(base_url: &str, addrs: &[SocketAddr]) -> Result<Self> {
+        if addrs.is_empty() {
+            return Ok(Self::new(base_url));
+        }
+        let url = Url::parse(base_url).context("invalid control-plane URL")?;
+        let host = url.host_str().context("control-plane URL has no host")?;
+        let http = reqwest::Client::builder()
+            .resolve_to_addrs(host, addrs)
+            .build()
+            .context("building the HTTP client")?;
+        Ok(ControlClient {
+            base: base_url.trim_end_matches('/').to_string(),
+            http,
+        })
+    }
+
+    /// The addresses and port of the control plane at `base_url`, from the system resolver.
+    pub async fn resolve(base_url: &str) -> Result<Vec<SocketAddr>> {
+        let url = Url::parse(base_url).context("invalid control-plane URL")?;
+        let addrs = tokio::task::spawn_blocking(move || url.socket_addrs(|| None))
+            .await
+            .context("resolver task")?
+            .context("resolving the control-plane host")?;
+        if addrs.is_empty() {
+            bail!("the control-plane host has no address");
+        }
+        Ok(addrs)
     }
 
     fn url(&self, path: &str) -> String {
