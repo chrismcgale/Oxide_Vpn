@@ -25,7 +25,7 @@ use oxide_client_core::{
 use oxide_common::agent::{AgentRequest, AgentResponse, ConnPhase, TunnelStatus, DEFAULT_SOCKET};
 use oxide_control_client::ControlClient;
 use oxide_net::{shutdown_signal, TunDevice};
-use oxide_wg_core::EngineHandle;
+use oxide_wg_core::WeakEngineHandle;
 
 #[derive(Parser)]
 #[command(name = "oxide-agentd", about = "Oxide VPN privileged agent")]
@@ -57,7 +57,8 @@ struct Active {
     meta: Arc<StdMutex<Option<ConnMeta>>>,
     /// Lifecycle phase, updated from the supervisor's `ConnEvent` stream.
     phase: Arc<StdMutex<ConnPhase>>,
-    handle: Arc<StdMutex<Option<EngineHandle<TunDevice>>>>,
+    /// Weak, because a strong handle keeps the TUN device open and stops each reconnect.
+    handle: Arc<StdMutex<Option<WeakEngineHandle<TunDevice>>>>,
     stop: watch::Sender<bool>,
     /// New-identity generation counter; bumping it makes the supervisor rotate the device
     /// key and reconnect to a different exit.
@@ -195,7 +196,7 @@ async fn status(state: &State) -> TunnelStatus {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|h| h.stats())
+                .and_then(|h| h.stats())
                 .unwrap_or_default();
             // Refine the event-driven phase with live handshake state: a `Connecting` phase is
             // promoted to `Connected` once the engine reports a completed handshake.
@@ -272,7 +273,7 @@ async fn connect(state: &State, mut req: ConnectRequest, kill_switch: bool) -> R
     // updates on each (re)connect so `status` reflects the current server and throughput.
     let meta: Arc<StdMutex<Option<ConnMeta>>> = Arc::new(StdMutex::new(None));
     let phase: Arc<StdMutex<ConnPhase>> = Arc::new(StdMutex::new(ConnPhase::Selecting));
-    let handle: Arc<StdMutex<Option<EngineHandle<TunDevice>>>> = Arc::new(StdMutex::new(None));
+    let handle: Arc<StdMutex<Option<WeakEngineHandle<TunDevice>>>> = Arc::new(StdMutex::new(None));
     let (stop_tx, stop_rx) = watch::channel(false);
     let (new_id_tx, new_id_rx) = watch::channel(0u64);
 
@@ -289,7 +290,7 @@ async fn connect(state: &State, mut req: ConnectRequest, kill_switch: bool) -> R
             ReconnectPolicy::default(),
             stop_rx,
             new_id_rx,
-            move |h| *handle_task.lock().unwrap() = Some(h),
+            move |h| *handle_task.lock().unwrap() = Some(h.downgrade()),
             move |ev| {
                 // Track the lifecycle phase for the UI, and cache per-connection metadata.
                 let mut phase = phase_task.lock().unwrap();

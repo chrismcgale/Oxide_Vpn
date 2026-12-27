@@ -1716,6 +1716,7 @@ dependencies = [
  "oxide-client-core",
  "oxide-common",
  "oxide-control-client",
+ "oxide-control-plane",
  "oxide-net",
  "oxide-wg-core",
  "serde_json",
