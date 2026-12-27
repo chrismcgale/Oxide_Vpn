@@ -1,10 +1,11 @@
 # Handoff
 
-> **Current status (2026-12-23, revival).** All work is on `rearchitect-wireguard`; `main`
-> has only the first README commit. 186 tests, clippy `-D` clean, cargo-deny clean, all 8
-> netns scripts PASS under root, plus a new kernel-WireGuard interop test (runs in CI) and
-> `scripts/netns-bench.sh`. The revival fixed 7 RUSTSEC advisories and a critical DAITA MTU
-> bug (see the SKILL changelog, 2026-12-23). The sections below this block are history.
+> **Current status.** Branch `fix/leaks-failover-claims`, from `rearchitect-wireguard`. It fixes
+> failover with one device key, the leaks during a reconnect and on IPv6, `mimic` with the kill
+> switch, the teardown after an error, and the mode of secret files. The README and the crate docs
+> now state the limit of each claim. 204 tests, plus 3 that need a private network namespace.
+> `scripts/netns-leak-test.sh` is new and needs its first run as root before a merge. The sections
+> below this block are history.
 
 ## Next work (ranked by value)
 1. **Real deployment.** Run `oxide-serverd` + control plane on a VPS; use it daily from

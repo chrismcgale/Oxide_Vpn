@@ -64,7 +64,7 @@ pub struct ConnectRequest {
     /// server). Ignored when an explicit `server`/`exit` is set.
     pub exclude: Vec<String>,
     /// If set (and the connection is post-quantum + single-hop), rotate the PQ-derived PSK on
-    /// this interval for forward secrecy — re-encapsulate to the server's PQ key, re-register
+    /// this interval — re-encapsulate to the server's PQ key, re-register
     /// the fresh ciphertext, and swap the peer's PSK in place (no reconnect). `None` = off.
     pub rekey_interval: Option<Duration>,
 }
@@ -204,7 +204,7 @@ pub struct MeshRequest {
 /// Unlike [`resolve_connection`], no peer carries a default route — the interface holds
 /// the mesh subnet (`address` is a `/16`), so only mesh traffic crosses the tunnel and
 /// normal internet egress is untouched. This is the "Tailscale, but actually private"
-/// side of the hybrid; combine with a `connect` for an anonymous exit.
+/// side of the hybrid; combine with a `connect` for an exit.
 pub async fn resolve_mesh(req: &MeshRequest) -> Result<Resolved> {
     let account = req.account.replace(' ', "");
     let device_key = load_or_create_key(&req.key_file)?;

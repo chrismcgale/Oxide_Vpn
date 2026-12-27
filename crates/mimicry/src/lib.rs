@@ -1,16 +1,16 @@
-//! TLS-1.3 protocol mimicry: make the tunnel look like plain HTTPS on the wire.
+//! TLS 1.3 framing: put the tunnel in records that have the TLS record format.
 //!
-//! The obfuscation layer ([`oxide_obfs`]) already turns each datagram into a
-//! high-entropy blob, but a sophisticated censor can still flag "high-entropy flow with
-//! no recognizable protocol." This layer wraps the flow so a passive observer sees a
-//! textbook TLS 1.3 session: a `ClientHello` with a real-looking SNI, a `ServerHello`,
-//! and then a stream of `application_data` records — indistinguishable from a browser
-//! fetching a website. Blocking it means blocking HTTPS.
+//! The obfuscation layer (`oxide_obfs`) turns each datagram into high-entropy bytes, but an
+//! observer can still flag a flow with no known protocol. This layer adds the outer format of a
+//! TLS 1.3 session: a `ClientHello` with an SNI, a `ServerHello`, and then `application_data`
+//! records over TCP. It is for a filter that checks record headers and the SNI.
 //!
-//! This is *mimicry*, not real TLS: both endpoints are ours and don't validate the
-//! handshake — it only has to look right to a DPI box. The actual security is the
-//! WireGuard AEAD (and the obfs layer) inside the records. It rides over TCP (real TLS
-//! is TCP), which is the accepted trade-off for a censorship-circumvention fallback.
+//! **This is not TLS, and a careful observer can tell.** Neither side runs a key exchange or
+//! checks the handshake. The `ServerHello` has a random session ID and does not echo the one from
+//! the client, as RFC 8446 requires. There is no certificate, and an active probe gets no real
+//! TLS session. The `ClientHello` is not a copy of a browser's, so its fingerprint can differ. No
+//! test compares the output with real browser traffic. The security comes only from the WireGuard
+//! AEAD inside the records.
 //!
 //! This module is pure byte-assembly; the transport that speaks it over a socket lives
 //! in `wg-core`.
