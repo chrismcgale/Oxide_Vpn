@@ -65,7 +65,7 @@ DB="$DIR/cp.db"
 # Wait until file $1 has a line that matches $2, for $3 seconds. Colour codes are removed.
 wait_log() {
     for _ in $(seq 1 "$3"); do
-        sed -E 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null | grep -qE "$2" && return 0
+        sed -E 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null | grep -E "$2" >/dev/null && return 0
         sleep 1
     done
     return 1
@@ -210,16 +210,39 @@ start_client() { # start_client <log> <args...>
     CLI_PID=$!
 }
 stop_client() { kill -TERM "$CLI_PID" 2>/dev/null || true; wait "$CLI_PID" 2>/dev/null || true; CLI_PID=""; }
-ks_active() { ip netns exec "$CLI" nft list table inet oxide-ks 2>/dev/null | grep -q "policy drop"; }
+
+# assert_ks <active|absent> <name>. Reads the full rule set, and prints it if the check fails.
+# Do not use "nft | grep -q" here: grep stops at the first match, nft then gets SIGPIPE, and
+# pipefail makes a true result false. An nft error is "unreadable", so it cannot pass as "absent".
+assert_ks() {
+    local rules state
+    if ! rules=$(ip netns exec "$CLI" nft list ruleset 2>&1); then
+        state=unreadable
+    elif [[ $rules != *"table inet oxide-ks "* ]]; then
+        state=absent
+    elif [[ $rules == *"hook output"*"policy drop;"* ]]; then
+        state=active
+    else
+        state="present, but without a drop policy"
+    fi
+    if [ "$state" = "$1" ]; then
+        pass "$2"
+    else
+        fail "$2 (state: $state)"
+        echo "$rules" | sed 's/^/    /'
+    fi
+}
 
 echo
+assert_ks absent "no kill switch at the start"
 echo "== 0. control: without a VPN the capture sees the test traffic =="
 start_capture "$DIR/0.pcap"; start_traffic onlink; sleep 3; stop_traffic; stop_capture
 if [ "$(count "$DIR/0.pcap" "udp dst port 9 and dst host $NET4")" -gt 0 ] &&
-   [ "$(count "$DIR/0.pcap" "ip6 and udp dst port 9 and dst host $NET6")" -gt 0 ]; then
-    pass "IPv4 and IPv6 leaks are detectable"
+   [ "$(count "$DIR/0.pcap" "ip6 and udp dst port 9 and dst host $NET6")" -gt 0 ] &&
+   [ "$(count "$DIR/0.pcap" "udp dst port 9 and dst host 10.70.0.1")" -gt 0 ]; then
+    pass "IPv4, IPv6 and on-link leaks are detectable"
 else
-    fail "IPv4 and IPv6 leaks are detectable"
+    fail "IPv4, IPv6 and on-link leaks are detectable"
 fi
 
 echo
@@ -228,6 +251,7 @@ start_client "$DIR/cli1.log" --country XA --kill-switch
 if ! wait_log "$DIR/cli1.log" "kill switch enabled; it stays active" 15; then
     fail "the kill switch started"; cat "$DIR/cli1.log"; exit 1
 fi
+assert_ks active "the kill switch is active"
 start_capture "$DIR/1.pcap"; start_traffic onlink
 # Wait for the first tunnel, then find the server that it uses.
 FIRST=""
@@ -249,7 +273,7 @@ if wait_exit_ip "${SRV_IP[$SECOND]}" 75; then
 else
     fail "traffic continues through server $SECOND with the same key"
 fi
-if ks_active; then pass "the kill switch is still active"; else fail "the kill switch is still active"; fi
+assert_ks active "the kill switch is still active"
 stop_traffic; stop_capture
 assert_only "$DIR/1.pcap" "$WG_A or $WG_B or $API" "no leak from start to failover"
 if [ "$(count "$DIR/1.pcap" "$WG_A")" -gt 0 ] && [ "$(count "$DIR/1.pcap" "$WG_B")" -gt 0 ]; then
@@ -260,8 +284,9 @@ fi
 
 echo
 echo "== 2. a deliberate disconnect restores the host =="
+assert_ks active "the kill switch is active before the disconnect"
 stop_client
-if ks_active; then fail "the kill switch is removed"; else pass "the kill switch is removed"; fi
+assert_ks absent "the kill switch is removed"
 if wait_exit_ip 10.70.0.2 5; then pass "direct IPv4 works again"; else fail "direct IPv4 works again"; fi
 if ip netns exec "$CLI" ping -6 -c 1 -W 2 "$NET6" >/dev/null 2>&1; then
     pass "direct IPv6 works again"
@@ -299,10 +324,11 @@ else
 fi
 sleep 5
 if kill -0 "$CLI_PID" 2>/dev/null; then pass "the client is still alive"; else fail "the client is still alive"; fi
-if ks_active; then pass "the kill switch is still active"; else fail "the kill switch is still active"; fi
+assert_ks active "the kill switch is still active"
 stop_traffic; stop_capture
 assert_only "$DIR/4.pcap" "$MIMIC or $API" "no leak before and after the server died"
 stop_client
+assert_ks absent "the kill switch is removed"
 
 if [ $RC -ne 0 ]; then
     for log in cp srva srvb srvm cli1 cli3 cli4; do
