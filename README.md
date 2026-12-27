@@ -10,6 +10,7 @@ Mullvad and NordLynx. Linux is the primary platform.
 
 The size is approximately 20,000 lines of Rust in 21 crates, with 204 tests that need no root.
 Oxide has no independent security audit. Do not use it to protect a person at risk.
+[THREAT_MODEL.md](THREAT_MODEL.md) says what it protects, from whom, and what it stores.
 
 ## What the tests check
 
