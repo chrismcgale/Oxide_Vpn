@@ -167,4 +167,12 @@ async fn full_flow_on_postgres() {
         n,
         "each concurrent device must get a distinct IP"
     );
+
+    // A device key that moves to a second server gets an address there and leaves the first.
+    let moved = cc
+        .register_device(&account, dev, &conc_server, None)
+        .await
+        .expect("move to a second server");
+    assert!(moved.assigned_ip.starts_with("10.20.0."));
+    assert!(ips.insert(moved.assigned_ip), "the move reused an address");
 }

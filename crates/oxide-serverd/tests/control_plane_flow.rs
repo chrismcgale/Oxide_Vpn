@@ -140,3 +140,151 @@ async fn control_plane_provisions_a_working_tunnel() {
         .expect("server tun channel closed");
     assert_eq!(received, packet);
 }
+
+/// A server engine on loopback with an empty peer table, as `oxide-serverd` starts it.
+async fn start_server(
+    key: &oxide_common::SecretKey,
+) -> (
+    std::net::SocketAddr,
+    oxide_wg_core::EngineHandle<MockTun>,
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = udp.local_addr().unwrap();
+    let (tun, inject, capture) = MockTun::pair();
+    let engine = Engine::build(key, vec![], Transport::plain(udp), tun);
+    let handle = engine.handle();
+    tokio::spawn(async move {
+        let _keep_tun_open = inject;
+        engine.run().await
+    });
+    (addr, handle, capture)
+}
+
+/// Failover with one device key: server A, then server B, then A again. After each move the
+/// new server carries a packet and the other server has no peer.
+#[tokio::test]
+async fn one_device_key_fails_over_between_servers() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let mut servers = Vec::new();
+    for (id, cidr) in [("a", "10.1.0.0/24"), ("b", "10.2.0.0/24")] {
+        let key = generate_secret();
+        let (addr, handle, capture) = start_server(&key).await;
+        let token = add_server(
+            &pool,
+            NewServer {
+                id,
+                public_key: &public_from_secret(&key).to_base64(),
+                endpoint: &addr.to_string(),
+                cidr: cidr.parse().unwrap(),
+                country: None,
+                city: None,
+                capacity: 0,
+                dns: None,
+                obfuscation_key: None,
+                pq_public_key: None,
+                transport: None,
+                daita: false,
+            },
+        )
+        .await
+        .unwrap();
+        servers.push((id, token, handle, capture));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { serve(listener, AppState::new(pool)).await.unwrap() });
+    let cc = ControlClient::new(&format!("http://{cp_addr}"));
+    let account = cc.create_account().await.unwrap();
+    let device = generate_secret();
+
+    for target in ["a", "b", "a"] {
+        let reg = cc
+            .register_device(&account, public_from_secret(&device), target, None)
+            .await
+            .unwrap();
+        let assigned: IpNet = reg.assigned_ip.parse().unwrap();
+        let IpAddr::V4(src) = assigned.addr() else {
+            panic!("expected v4")
+        };
+        for (id, token, handle, _) in &servers {
+            let peers = cc.fetch_peers(id, token).await.unwrap();
+            assert_eq!(peers.len(), usize::from(*id == target), "peers on {id}");
+            handle.reconcile(peers.iter().map(peer_from_entry).collect());
+        }
+
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, inject, _capture) = MockTun::pair();
+        let client = Engine::build(
+            &device,
+            vec![PeerParams {
+                public_key: reg.server.public_key,
+                preshared_key: None,
+                endpoint: Some(reg.server.endpoint.parse().unwrap()),
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: Some(5),
+            }],
+            Transport::plain(udp),
+            tun,
+        );
+        let running = tokio::spawn(client.run());
+        let packet = ipv4_packet(
+            src,
+            reg.server.tunnel_ip.parse().unwrap(),
+            target.as_bytes(),
+        );
+        inject.send(packet.clone()).unwrap();
+        let (_, _, _, capture) = servers.iter_mut().find(|s| s.0 == target).unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(10), capture.recv())
+            .await
+            .unwrap_or_else(|_| panic!("server {target} never got the packet"))
+            .unwrap();
+        assert_eq!(received, packet);
+        running.abort();
+    }
+}
+
+/// A device that leaves and comes back between two polls can get a different tunnel IP. The
+/// server must then accept packets from the new address.
+#[tokio::test]
+async fn reconcile_applies_a_changed_tunnel_ip() {
+    let server_key = generate_secret();
+    let (server_addr, handle, mut capture) = start_server(&server_key).await;
+    let device = generate_secret();
+    let entry = |ip: &str| PeerParams {
+        public_key: public_from_secret(&device),
+        preshared_key: None,
+        endpoint: None,
+        allowed_ips: vec![ip.parse().unwrap()],
+        persistent_keepalive: None,
+    };
+    handle.reconcile(vec![entry("10.8.0.2/32")]);
+    handle.reconcile(vec![entry("10.8.0.9/32")]);
+
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (tun, inject, _capture) = MockTun::pair();
+    let client = Engine::build(
+        &device,
+        vec![PeerParams {
+            public_key: public_from_secret(&server_key),
+            preshared_key: None,
+            endpoint: Some(server_addr),
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+            persistent_keepalive: None,
+        }],
+        Transport::plain(udp),
+        tun,
+    );
+    tokio::spawn(client.run());
+    let packet = ipv4_packet(
+        "10.8.0.9".parse().unwrap(),
+        "10.8.0.1".parse().unwrap(),
+        b"new address",
+    );
+    inject.send(packet.clone()).unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), capture.recv())
+        .await
+        .expect("the server dropped the packet from the new address")
+        .unwrap();
+    assert_eq!(received, packet);
+}

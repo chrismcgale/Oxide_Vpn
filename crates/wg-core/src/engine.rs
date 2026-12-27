@@ -759,9 +759,22 @@ impl<T: TunQueue> EngineHandle<T> {
                 self.remove_peer(&PublicKey(id));
             }
         }
-        let mut table = self.shared.table.write().unwrap();
         for p in desired {
-            table.add(p);
+            // A device that left this server and came back between two polls can have a new
+            // tunnel IP. `add` ignores a known key, so replace the peer or its packets fail
+            // the source check.
+            let moved = self
+                .shared
+                .table
+                .read()
+                .unwrap()
+                .get(&p.public_key.0)
+                .is_some_and(|peer| peer.allowed_ips != p.allowed_ips);
+            if moved {
+                self.replace_peer(p);
+            } else {
+                self.shared.table.write().unwrap().add(p);
+            }
         }
     }
 }

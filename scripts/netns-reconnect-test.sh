@@ -19,7 +19,7 @@ CLI=oxide-cli
 CP=oxide-cp
 DIR=$(mktemp -d)
 BIN=target/debug
-RUN_SECS=${RUN_SECS:-46} # long enough for ~2 connect-timeout (20s) + backoff cycles
+RUN_SECS=${RUN_SECS:-66} # long enough for ~2 connect-timeout (30s) + backoff cycles
 
 cleanup() {
     set +e
