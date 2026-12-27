@@ -33,7 +33,9 @@ class Lab:
     def __init__(self, servers):
         self.dir = Path(tempfile.mkdtemp(prefix="oxide-lab-"))
         self.procs = {}
-        self.servers = servers  # name -> (id, extra add-server flags, one-way delay [ms])
+        # name -> (id, extra add-server flags, one-way delay [ms], transport). A transport other than
+        # None also turns on post-quantum.
+        self.servers = {k: (*v, None)[:4] for k, v in servers.items()}
 
     def __enter__(self):
         self._links()
@@ -82,7 +84,7 @@ class Lab:
             sh("ip", "-n", ns, "link", "set", "eth0", "up")
             sh("ip", "-n", "rtr", "link", "set", f"to-{ns}", "up")
             sh("ip", "-n", ns, "route", "add", "default", "via", gw)
-        for s, (_, _, delay) in self.servers.items():
+        for s, (_, _, delay, _) in self.servers.items():
             if delay:
                 for ns, dev in ((s, "eth0"), ("rtr", f"to-{s}")):
                     sh("ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", dev, "root",
@@ -98,8 +100,18 @@ class Lab:
         """Register each server, then start the control plane and the servers."""
         db, self.url = self.dir / "cp.db", f"http://{CP}:8080"
         cp = BIN / "oxide-control-plane"
-        for i, (s, (sid, flags, _)) in enumerate(self.servers.items()):
+        for i, (s, (sid, flags, _, transport)) in enumerate(self.servers.items()):
             private, public = self.keypair()
+            extra = ""
+            if transport:
+                shared, _ = self.keypair()
+                seed, pq_public = re.findall(r"[A-Za-z0-9+/=]{80,}",
+                                             sh(BIN / "oxide-serverd", "pq-genkey"))
+                extra = f'transport = "{transport}"\npq_private_seed = "{seed}"'
+                flags = [*flags, "--pq-public-key", pq_public, "--transport", transport]
+                if transport != "plain":
+                    extra += f'\nobfuscation_key = "{shared}"'
+                    flags += ["--obfuscation-key", shared]
             out = sh(cp, "--db", db, "add-server", "--id", sid, "--public-key", public,
                      "--endpoint", f"{SERVERS[s]}:51820", "--cidr", f"10.{81 + i}.0.0/24", *flags)
             token = re.search(r"auth_token:\s*(\S+)", out).group(1)
@@ -108,6 +120,7 @@ class Lab:
 private_key = "{private}"
 address = "10.{81 + i}.0.1/24"
 listen_port = 51820
+{extra}
 [nat]
 egress = "eth0"
 [control_plane]

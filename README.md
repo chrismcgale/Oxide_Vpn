@@ -8,6 +8,11 @@ privacy features above the tunnel. The data plane uses
 (Noise_IKpsk2, ChaCha20-Poly1305 over UDP). The architecture follows the model of
 Mullvad and NordLynx. Linux is the primary platform.
 
+![Terminal recording of oxide-tui: kill switch on, connect to fra-1, new identity on nyc-1, disconnect](docs/figures/tui.gif)
+
+*The real `oxide-tui` with the agent and three servers in network namespaces, at 2.5x speed. The
+keys are below the screen. The delays to the servers are simulated.*
+
 The size is approximately 20,000 lines of Rust in 21 crates, with 204 tests that need no root.
 Oxide has no independent security audit. Do not use it to protect a person at risk.
 [THREAT_MODEL.md](THREAT_MODEL.md) says what it protects, from whom, and what it stores.
@@ -35,6 +40,15 @@ Multihop, mesh, post-quantum, DAITA and each stealth transport have loopback tes
 handshakes. The decoy and the seccomp filter have tests of their own. Of these features, only
 post-quantum and `mimic` also have a live test.
 
+### Failover
+
+![Path of each packet when the first server stops, without and with the kill switch](docs/figures/failover.svg)
+
+*The client sends one packet each 0.1 s, and the first server stops at 20 s (dashed line). The
+receiver finds the path from the source address. WireGuard finds the dead link after approximately
+100 s. Without the kill switch, 10 packets then leave directly, before the second tunnel starts.
+One run for each panel, in network namespaces.*
+
 ### Performance
 
 `scripts/netns-bench.sh` measures one TCP stream through the tunnel (release build,
@@ -47,6 +61,18 @@ Intel Core Ultra 9 285H, network namespaces on one host, one 5-second run):
 | `obfs` (obfuscated UDP) | 1.21 Gbit/s | 0.30 ms |
 | `quic` (QUIC-like headers) | 1.09 Gbit/s | 0.24 ms |
 | `daita` (constant-rate cells) | 1.8 Mbit/s | 8.3 ms |
+
+![Size and time of each packet on the wire, for five cases with the same traffic](docs/figures/wire_time.svg)
+
+*What an observer sees between the client and the server. The traffic is the same in all panels:
+two bursts of 100 UDP packets with random sizes. `obfs` and `quic` keep the times. DAITA sends
+cells also when there is no traffic. One run for each panel.*
+
+![Cumulative distribution of the packet sizes on the wire](docs/figures/wire_cdf.svg)
+
+*The sizes in the same runs. `plain` adds 60 bytes to each packet, so the size stays visible.
+`obfs` and `quic` round it up to six steps. The largest `quic` packets do not fit in 1500 bytes,
+so each one also gives a fragment of 29 bytes. With DAITA all packets have one size.*
 
 DAITA is slow by design. It sends a fixed-size cell at a fixed rate, so the packet rate does not
 follow the traffic. The default rate is approximately 2.3 Mbit/s.
@@ -66,6 +92,10 @@ The project page on the portfolio site is
 | DNS | `systemd-resolved`, or `/etc/resolv.conf`. | A NetworkManager setup without `systemd-resolved` can put its own server back. |
 | Split tunnel | Include or exclude networks. | By address, not by application. Not with the kill switch. |
 
+![State diagram: the kill switch is active from connect to disconnect](docs/figures/kill_switch.svg)
+
+*Diagram. With `--kill-switch`, the rules stay active in all states in the grey area.*
+
 A deliberate disconnect removes the kill switch: Ctrl-C, SIGTERM, or a disconnect in the TUI.
 After a crash it stays, and `sudo oxide-client unblock` removes it.
 
@@ -81,6 +111,11 @@ Prometheus metrics. It uses SQLite, or Postgres if more than one node shares the
 - Secret files (`server.toml`, device keys, the SQLite file) have mode 0600. They are not encrypted.
 
 ### Privacy features
+
+![Diagram of a multihop connection and what each party sees](docs/figures/visibility.svg)
+
+*Diagram. What each party sees in a multihop connection. With one server, that server sees both the
+client address and the traffic.*
 
 | Feature | What it does | Limit |
 |---------|--------------|-------|
@@ -119,6 +154,9 @@ sudo bash scripts/netns-classic-test.sh
 
 # Measure throughput for each transport.
 sudo bash scripts/netns-bench.sh
+
+# Measure and draw the figures again (no root, approximately 6 minutes).
+scripts/figures/make.sh
 ```
 
 The config templates are in `configs/`. The operations runbook is
@@ -137,6 +175,10 @@ The config templates are in `configs/`. The operations runbook is
                        │
  oxide-serverd ── polls peers, sends heartbeats ── wg-core + relay + seccomp + attest
 ```
+
+![Block diagram of the path of one packet through the client](docs/figures/packet_path.svg)
+
+*Diagram. The path of one outgoing packet through the client. The kill switch is optional too.*
 
 | Crate | Role |
 |-------|------|
