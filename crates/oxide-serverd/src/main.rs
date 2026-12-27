@@ -333,7 +333,9 @@ async fn provision(a: ProvisionArgs) -> Result<()> {
         server_id: &a.id,
         token: &token,
     });
-    std::fs::write(&a.out, toml).with_context(|| format!("writing {}", a.out.display()))?;
+    // The file holds the WireGuard key, the PQ seed, the obfuscation key and the server token.
+    oxide_common::secret_file::write(&a.out, toml.as_bytes())
+        .with_context(|| format!("writing {}", a.out.display()))?;
 
     println!("Provisioned server '{}' → {}", a.id, a.out.display());
     println!("  tunnel IP: {address}   endpoint: {}", a.endpoint);
