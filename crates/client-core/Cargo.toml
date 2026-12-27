@@ -21,3 +21,4 @@ base64 = "0.22"
 
 [dev-dependencies]
 oxide-common = { path = "../common" }
+oxide-control-plane = { path = "../control-plane" }

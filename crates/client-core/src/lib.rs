@@ -6,7 +6,8 @@
 //!     encapsulation, device registration) and produce a local interface config + peer.
 //!     No privileges needed.
 //!   * [`run_tunnel`] — bring up the TUN device, install routing/kill-switch/DNS, run the
-//!     engine until a caller-supplied `stop` future resolves, then tear everything down.
+//!     engine until a caller-supplied `stop` future resolves, then undo the host changes.
+//!     The kill switch stays active until the caller uses [`release_kill_switch`].
 //!     Requires `CAP_NET_ADMIN`. A `on_ready` callback hands back the [`EngineHandle`] so
 //!     a supervisor (the agent) can read live stats.
 
@@ -22,14 +23,20 @@ use ipnet::IpNet;
 use tracing::{debug, info, warn};
 
 use oxide_common::api::RegisterDeviceResponse;
+use oxide_common::killswitch::PermittedEndpoint;
 use oxide_common::{keys, InterfaceConfig, PublicKey, SecretKey, TransportKind};
 use oxide_control_client::ControlClient;
 use oxide_net::{bring_up_interface, dns, killswitch, netlink, Netlink, TunDevice};
 use oxide_wg_core::{Daita, Engine, EngineHandle, MimicTransport, PeerParams, Transport};
 
+mod host;
 pub mod latency;
 pub mod reconnect;
 pub mod split;
+#[cfg(test)]
+mod supervise_tests;
+pub use host::release_kill_switch;
+use host::{Host, HostState, SystemHost};
 pub use reconnect::{ConnEvent, ConnInfo, ReconnectPolicy, TunnelOutcome};
 
 /// The tunnel interface name.
@@ -39,6 +46,9 @@ pub const IFNAME: &str = "oxide0";
 #[derive(Debug, Clone)]
 pub struct ConnectRequest {
     pub control_plane: String,
+    /// Addresses of the control-plane host. If this is not empty, no DNS lookup is done.
+    /// [`run_supervised`] fills it before it activates the kill switch, which blocks DNS.
+    pub control_plane_addrs: Vec<SocketAddr>,
     pub account: String,
     /// Explicit single-hop server id (else auto-select).
     pub server: Option<String>,
@@ -87,7 +97,7 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
     let account = req.account.replace(' ', "");
     let device_key = load_or_create_key(&req.key_file)?;
     let device_pub = keys::public_from_secret(&device_key);
-    let cc = ControlClient::new(&req.control_plane);
+    let cc = ControlClient::pinned(&req.control_plane, &req.control_plane_addrs)?;
 
     // The single-hop server's PQ public key (base64), captured so the rekey driver can
     // re-encapsulate. `None` for multihop (rekey targets single-hop in v1).
@@ -337,9 +347,6 @@ pub fn resolve_registration(
     Ok((iface, peer))
 }
 
-/// Bring up the interface, install routing/kill-switch/DNS, run the engine until `stop`
-/// resolves, then tear everything down. `on_ready` receives the engine handle once it's
-/// running (for live stats).
 /// Build the client-side [`Transport`] the config selects. Stealth transports need the
 /// shared `key`; the TLS-mimicry (TCP) transport connects to a peer's endpoint. The QUIC
 /// transport is used without decoy-forwarding client-side (decoy is a server concern).
@@ -399,14 +406,26 @@ async fn default_gw_for(nl: &Netlink, ip: IpAddr) -> Result<(IpAddr, u32)> {
     Ok((gw, dev_idx))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// How long a transport may take to connect when there is no [`ReconnectPolicy`].
+const TRANSPORT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bring up the interface, install routing/kill-switch/DNS, and run the engine until `stop`
+/// resolves. `on_ready` receives the engine handle once it's running (for live stats).
+///
+/// Routes and DNS are restored on every return path, also after an error in the setup.
+///
+/// `kill_switch` is `Some` to activate the kill switch. Its value is the control-plane addresses
+/// that must stay reachable; the VPN server is always permitted. This function never removes the
+/// kill switch: when the tunnel ends for a reason that the user did not ask for, traffic must
+/// stay blocked. The caller uses [`release_kill_switch`] after a deliberate disconnect.
+///
+/// `policy` is the liveness watchdog. `Some` = a lost link returns `LinkDead` so that
+/// [`run_supervised`] can connect again; `None` = run until the engine ends or `stop` fires (mesh
+/// / static `up`, where there's nothing to fail over to and a peerless mesh is legitimate).
 pub async fn run_tunnel<Stop, Ready>(
     iface: &InterfaceConfig,
     peers: Vec<PeerParams>,
-    kill_switch: bool,
-    // Liveness watchdog policy. `Some` = detect a dead link and return `LinkDead` (used by
-    // `run_supervised`); `None` = run until the engine ends or `stop` fires (mesh / static
-    // `up`, where there's nothing to fail over to and a peerless mesh is legitimate).
+    kill_switch: Option<&[SocketAddr]>,
     policy: Option<ReconnectPolicy>,
     stop: Stop,
     on_ready: Ready,
@@ -421,6 +440,41 @@ where
         .context("bringing up tun interface")?;
     info!(iface = IFNAME, addr = %iface.address, mtu = iface.mtu(), "interface up");
 
+    let mut state = HostState::default();
+    let result = configure_and_run(
+        &nl,
+        (tun, tun_idx),
+        &mut state,
+        iface,
+        peers,
+        kill_switch,
+        policy,
+        stop,
+        on_ready,
+    )
+    .await;
+    state.restore(&nl, tun_idx).await;
+    result
+}
+
+/// The body of [`run_tunnel`]. It records each host change in `state` before it makes it, so the
+/// caller can undo a partial setup.
+#[allow(clippy::too_many_arguments)]
+async fn configure_and_run<Stop, Ready>(
+    nl: &Netlink,
+    (tun, tun_idx): (TunDevice, u32),
+    state: &mut HostState,
+    iface: &InterfaceConfig,
+    peers: Vec<PeerParams>,
+    kill_switch: Option<&[SocketAddr]>,
+    policy: Option<ReconnectPolicy>,
+    stop: Stop,
+    on_ready: Ready,
+) -> Result<TunnelOutcome>
+where
+    Stop: Future<Output = ()>,
+    Ready: FnOnce(EngineHandle<TunDevice>),
+{
     // Plan routing from the peers' allowed_ips + the interface's split config: which family
     // (if any) is full-tunnel, which CIDRs route via the tunnel (include), and which are
     // pinned around it (exclude). See `split::plan_routes`.
@@ -431,20 +485,14 @@ where
     let plan = split::plan_routes(&allowed, &iface.split_include, &iface.split_exclude);
     // Fail before touching the routing table: the kill switch permits only the tunnel + the
     // server endpoint, so excluded CIDRs (which must reach the underlay) can't coexist.
-    if kill_switch && !plan.via_gateway.is_empty() {
+    if kill_switch.is_some() && !plan.via_gateway.is_empty() {
         anyhow::bail!(
             "--kill-switch is incompatible with split_exclude: excluded CIDRs route around \
              the tunnel and the kill switch would block them"
         );
     }
 
-    let mut routed_v4 = false;
-    let mut routed_v6 = false;
     let mut full_tunnel_endpoint: Option<SocketAddr> = None;
-    let mut pinned: Option<(IpAddr, IpAddr, u32)> = None;
-    // Split-tunnel routes we install, tracked so teardown removes exactly what we added.
-    let mut tunnel_routes: Vec<IpNet> = Vec::new();
-    let mut gateway_pins: Vec<(IpNet, IpAddr, u32)> = Vec::new();
 
     // Full-tunnel: pin the server endpoint via the current default gateway BEFORE swinging
     // the default, or the encrypted UDP would recurse into the tunnel. The gateway is
@@ -454,25 +502,34 @@ where
             .iter()
             .find_map(|p| p.endpoint)
             .context("full-tunnel peer must have an endpoint")?;
-        let (gw, dev_idx) = default_gw_for(&nl, endpoint.ip()).await?;
+        let (gw, dev_idx) = default_gw_for(nl, endpoint.ip()).await?;
+        state.endpoint_pin = Some((endpoint.ip(), gw, dev_idx));
         nl.add_host_route_via(endpoint.ip(), gw, dev_idx)
             .await
             .context("pinning server endpoint route")?;
+        // Block IPv6 before IPv4 moves, so that an application never sees a tunnel on IPv4 and
+        // the original route on IPv6.
+        if plan.block_v6 {
+            state.v6_blocked = true;
+            nl.block_v6_default()
+                .await
+                .context("blocking the IPv6 default route")?;
+            info!("the tunnel carries only IPv4; the IPv6 default route is unreachable");
+        }
         if plan.full_tunnel_v4 {
+            state.default_v4 = true;
             nl.set_default_v4_via_dev(tun_idx)
                 .await
                 .context("swinging IPv4 default into tunnel")?;
-            routed_v4 = true;
         }
         if plan.full_tunnel_v6 {
+            state.default_v6 = true;
             nl.set_default_v6_via_dev(tun_idx)
                 .await
                 .context("swinging IPv6 default into tunnel")?;
-            routed_v6 = true;
         }
         info!(server = %endpoint.ip(), via = %gw, "default route swung into tunnel");
         full_tunnel_endpoint = Some(endpoint);
-        pinned = Some((endpoint.ip(), gw, dev_idx));
     }
 
     // Include-mode CIDRs: route each on-link via the tunnel device. This is what used to
@@ -480,7 +537,7 @@ where
     for cidr in &plan.via_tunnel {
         match nl.add_route_dev(*cidr, tun_idx).await {
             Ok(()) => {
-                tunnel_routes.push(*cidr);
+                state.tunnel_routes.push(*cidr);
                 info!(%cidr, "routed via tunnel (split include)");
             }
             // The interface subnet is auto-routed when its address is assigned; a duplicate
@@ -495,37 +552,55 @@ where
     // Exclude-mode CIDRs: pin around the tunnel via the original default gateway of each
     // CIDR's own family (v6 excludes pin via the v6 default).
     for cidr in &plan.via_gateway {
-        let (gw, dev_idx) = default_gw_for(&nl, cidr.addr()).await?;
+        let (gw, dev_idx) = default_gw_for(nl, cidr.addr()).await?;
         nl.add_route_via(*cidr, gw, dev_idx)
             .await
             .context("pinning split-exclude route")?;
-        gateway_pins.push((*cidr, gw, dev_idx));
+        state.gateway_pins.push((*cidr, gw, dev_idx));
         info!(%cidr, via = %gw, "pinned around tunnel (split exclude)");
     }
 
-    let dns_guard = match iface.dns {
-        Some(d) => {
-            let guard = dns::set_dns(IFNAME, &[d]).context("setting tunnel DNS")?;
-            info!(dns = %d, backend = ?dns::detect_backend(), "tunnel DNS installed");
-            Some(guard)
-        }
-        None => None,
-    };
+    if let Some(d) = iface.dns {
+        state.dns = Some(dns::set_dns(IFNAME, &[d]).context("setting tunnel DNS")?);
+        info!(dns = %d, backend = ?dns::detect_backend(), "tunnel DNS installed");
+    }
 
-    if kill_switch {
+    let kind = iface.transport_kind();
+    if let Some(control_plane) = kill_switch {
         let ep = full_tunnel_endpoint
             .context("--kill-switch requires a full-tunnel (0.0.0.0/0) peer with an endpoint")?;
-        killswitch::enable(ep.ip(), ep.port(), IFNAME).context("enabling kill switch")?;
+        killswitch::enable(
+            IFNAME,
+            &permitted_endpoints(control_plane, Some((ep, kind))),
+        )
+        .context("enabling kill switch")?;
         info!(server = %ep, "kill switch enabled");
     }
 
     let bind_port = iface.listen_port.unwrap_or(0);
-    let kind = iface.transport_kind();
     if iface.daita && !kind.is_stealth() {
         anyhow::bail!("daita = true requires a stealth transport (obfs / quic / mimic)");
     }
     let key = iface.obfuscation_key.as_ref().map(|k| *k.as_bytes());
-    let transport = build_client_transport(kind, bind_port, &peers, key).await?;
+    let connect_limit = policy.map_or(TRANSPORT_CONNECT_TIMEOUT, |p| p.connect_timeout);
+    tokio::pin!(stop);
+    let connected = tokio::select! {
+        _ = &mut stop => return Ok(TunnelOutcome::Disconnected),
+        r = tokio::time::timeout(
+            connect_limit,
+            build_client_transport(kind, bind_port, &peers, key),
+        ) => r.unwrap_or_else(|_| Err(anyhow::anyhow!("the transport did not connect in time"))),
+    };
+    let transport = match connected {
+        Ok(t) => t,
+        // `mimic` connects a TCP stream here, so a dead server is an error, not a lost
+        // handshake. For the supervisor it is the same event.
+        Err(e) if policy.is_some() && kind == TransportKind::Mimic => {
+            warn!(error = %format!("{e:#}"), "server unreachable");
+            return Ok(TunnelOutcome::LinkDead { was_up: false });
+        }
+        Err(e) => return Err(e),
+    };
 
     let engine = Engine::build(&iface.private_key, peers, transport, tun);
     // DAITA (traffic-analysis defense): shape client egress. Adaptive (4A) = jittered timing +
@@ -570,42 +645,51 @@ where
         }
     };
 
-    let outcome = tokio::select! {
-        r = engine.run() => { r.context("engine stopped")?; TunnelOutcome::Disconnected }
-        _ = stop => { info!("shutting down"); TunnelOutcome::Disconnected }
+    tokio::select! {
+        r = engine.run() => {
+            // The engine ends by itself only on a fault, for example a closed `mimic` stream.
+            // With a supervisor this is a lost link: it must connect again, not end.
+            if policy.is_some() {
+                warn!(result = ?r, "engine stopped; tearing down for reconnect");
+                let was_up = handle.stats().handshake_age_secs.is_some();
+                return Ok(TunnelOutcome::LinkDead { was_up });
+            }
+            r.context("engine stopped")?;
+            Ok(TunnelOutcome::Disconnected)
+        }
+        _ = &mut stop => {
+            info!("shutting down");
+            Ok(TunnelOutcome::Disconnected)
+        }
         was_up = watchdog => {
             warn!("tunnel link is dead (no handshake); tearing down for reconnect");
-            TunnelOutcome::LinkDead { was_up }
+            Ok(TunnelOutcome::LinkDead { was_up })
         }
-    };
+    }
+}
 
-    // Teardown in reverse order.
-    if kill_switch {
-        if let Err(e) = killswitch::disable() {
-            warn!(?e, "failed to remove kill switch");
+/// The endpoints that the kill switch permits: the control plane (HTTP, so TCP) and, during a
+/// tunnel, the server with the protocol of its transport.
+fn permitted_endpoints(
+    control_plane: &[SocketAddr],
+    server: Option<(SocketAddr, TransportKind)>,
+) -> Vec<PermittedEndpoint> {
+    let server = server.map(|(addr, kind)| match kind {
+        TransportKind::Mimic => PermittedEndpoint::tcp(addr),
+        TransportKind::Plain | TransportKind::Obfs | TransportKind::Quic => {
+            PermittedEndpoint::udp(addr)
         }
-    }
-    if let Some(guard) = dns_guard {
-        dns::restore(guard);
-    }
-    for (cidr, gw, dev_idx) in &gateway_pins {
-        let _ = nl.del_route_via(*cidr, *gw, *dev_idx).await;
-    }
-    for cidr in &tunnel_routes {
-        let _ = nl.del_route_dev(*cidr, tun_idx).await;
-    }
-    if let Some((host, gw, dev_idx)) = pinned {
-        let _ = nl.del_host_route_via(host, gw, dev_idx).await;
-    }
-    if routed_v4 || routed_v6 {
-        nl.clear_default_via_dev(tun_idx, routed_v6).await;
-    }
-    Ok(outcome)
+    });
+    server
+        .into_iter()
+        .chain(control_plane.iter().copied().map(PermittedEndpoint::tcp))
+        .collect()
 }
 
 /// Everything the rekey driver needs to rotate the PQ PSK on a live single-hop connection.
 struct RekeyContext {
     control_plane: String,
+    control_plane_addrs: Vec<SocketAddr>,
     account: String,
     device_pub: PublicKey,
     server_id: String,
@@ -628,6 +712,7 @@ fn build_rekey_context(req: &ConnectRequest, resolved: &Resolved) -> Option<Reke
     peer.preshared_key?;
     Some(RekeyContext {
         control_plane: req.control_plane.clone(),
+        control_plane_addrs: req.control_plane_addrs.clone(),
         account: req.account.replace(' ', ""),
         device_pub: keys::public_from_secret(&resolved.iface.private_key),
         server_id,
@@ -654,7 +739,13 @@ async fn rekey_loop(
     handle_rx: tokio::sync::watch::Receiver<Option<EngineHandle<TunDevice>>>,
     interval: Duration,
 ) {
-    let cc = ControlClient::new(&ctx.control_plane);
+    let cc = match ControlClient::pinned(&ctx.control_plane, &ctx.control_plane_addrs) {
+        Ok(cc) => cc,
+        Err(e) => {
+            warn!(error = %e, "rekey: no control-plane client; the PSK will not rotate");
+            return std::future::pending().await;
+        }
+    };
     let mut tick = tokio::time::interval(interval);
     tick.tick().await; // the first tick fires immediately; skip it
     loop {
@@ -695,7 +786,42 @@ async fn rekey_loop(
 /// `stop` is a `watch` channel (send `true` to disconnect). `on_ready` is called with a
 /// fresh [`EngineHandle`] on every (re)connect so a supervisor can read live stats;
 /// `on_event` receives [`ConnEvent`]s for status display.
+///
+/// After the first attempt starts, no tunnel error ends the loop: each one leads to a new attempt.
+///
+/// With `kill_switch`, the kill switch is active from before the first control-plane request
+/// until the caller uses [`release_kill_switch`]. It stays active across every reconnect and also
+/// when this function returns. Between tunnels only the control plane is reachable.
 pub async fn run_supervised<Ready, Event>(
+    req: ConnectRequest,
+    kill_switch: bool,
+    policy: ReconnectPolicy,
+    stop: tokio::sync::watch::Receiver<bool>,
+    new_identity: tokio::sync::watch::Receiver<u64>,
+    on_ready: Ready,
+    on_event: Event,
+) -> Result<()>
+where
+    Ready: Fn(EngineHandle<TunDevice>) + Clone,
+    Event: Fn(ConnEvent),
+{
+    supervise(
+        &SystemHost,
+        req,
+        kill_switch,
+        policy,
+        stop,
+        new_identity,
+        on_ready,
+        on_event,
+    )
+    .await
+}
+
+/// The loop of [`run_supervised`], generic over the privileged operations.
+#[allow(clippy::too_many_arguments)]
+async fn supervise<H, Ready, Event>(
+    host: &H,
     mut req: ConnectRequest,
     kill_switch: bool,
     policy: ReconnectPolicy,
@@ -705,6 +831,7 @@ pub async fn run_supervised<Ready, Event>(
     on_event: Event,
 ) -> Result<()>
 where
+    H: Host,
     Ready: Fn(EngineHandle<TunDevice>) + Clone,
     Event: Fn(ConnEvent),
 {
@@ -715,6 +842,34 @@ where
     // from the next selection so a "new identity" always lands on a different server).
     let mut id_gen = *new_identity.borrow();
     let mut identity_exclude: Option<String> = None;
+
+    // The kill switch blocks DNS outside the tunnel, so find the control plane first and use
+    // the same addresses for the whole session.
+    while kill_switch && req.control_plane_addrs.is_empty() {
+        let found = tokio::select! {
+            _ = reconnect::stopped(stop.clone()) => return Ok(()),
+            r = ControlClient::resolve(&req.control_plane) => r,
+        };
+        match found {
+            Ok(addrs) => req.control_plane_addrs = addrs,
+            Err(e) => {
+                attempt = attempt.saturating_add(1);
+                let wait = reconnect::backoff(attempt, &policy);
+                warn!(
+                    error = %format!("{e:#}"), ?wait,
+                    "cannot find the control plane, so the kill switch is not active yet; retrying"
+                );
+                if sleep_or_stop(wait, &mut stop).await {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let between_tunnels = permitted_endpoints(&req.control_plane_addrs, None);
+    if kill_switch {
+        host.arm(&between_tunnels).context("enabling kill switch")?;
+        info!("kill switch enabled; it stays active until you disconnect");
+    }
 
     loop {
         if *stop.borrow() {
@@ -729,8 +884,23 @@ where
         }
         req.exclude = exclude;
 
+        // Stop permitting the server of the last attempt. If this fails, the old rules (which
+        // also drop everything else) are still in place.
+        if kill_switch {
+            if let Err(e) = host.arm(&between_tunnels) {
+                warn!(error = %e, "could not update the kill switch; the old rules stay");
+            }
+        }
+
         on_event(ConnEvent::Selecting);
-        let resolved = match resolve_connection(&req).await {
+        // A request with no answer must not hold the loop, or a stop, for ever.
+        let answer = tokio::select! {
+            _ = reconnect::stopped(stop.clone()) => break,
+            r = tokio::time::timeout(policy.connect_timeout, resolve_connection(&req)) => r,
+        };
+        let resolved = match answer
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the control plane did not answer in time")))
+        {
             Ok(r) => r,
             Err(e) => {
                 attempt = attempt.saturating_add(1);
@@ -784,25 +954,38 @@ where
                 outer(h);
             }
         };
-        let outcome = match (rekey_ctx, req.rekey_interval) {
+        let tunnel = host.run_tunnel(
+            &resolved.iface,
+            resolved.peers,
+            kill_switch.then_some(req.control_plane_addrs.as_slice()),
+            policy,
+            teardown,
+            on_ready_attempt,
+        );
+        let result = match (rekey_ctx, req.rekey_interval) {
             (Some(ctx), Some(interval)) => {
                 tokio::select! {
-                    o = run_tunnel(&resolved.iface, resolved.peers, kill_switch, Some(policy), teardown, on_ready_attempt) => o?,
+                    r = tunnel => r,
                     _ = rekey_loop(ctx, handle_rx, interval) => {
                         unreachable!("rekey loop runs until the tunnel future cancels it")
                     }
                 }
             }
-            _ => {
-                run_tunnel(
-                    &resolved.iface,
-                    resolved.peers,
-                    kill_switch,
-                    Some(policy),
-                    teardown,
-                    on_ready_attempt,
-                )
-                .await?
+            _ => tunnel.await,
+        };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            // A local fault (no default route, a busy interface, ...). The server is not the
+            // cause, so do not avoid it.
+            Err(e) => {
+                attempt = attempt.saturating_add(1);
+                let wait = reconnect::backoff(attempt, &policy);
+                warn!(error = %format!("{e:#}"), ?wait, "tunnel setup failed; retrying");
+                on_event(ConnEvent::Reconnecting { server, wait });
+                if sleep_or_stop(wait, &mut stop).await {
+                    break;
+                }
+                continue;
             }
         };
 
@@ -821,10 +1004,21 @@ where
                     break;
                 }
                 id_gen = gen;
-                let (_key, excl) = rotate_identity(
-                    &req.key_file,
-                    (!server.is_empty()).then_some(server.as_str()),
-                )?;
+                // Do not connect with the old key: the user asked for a new identity.
+                let left = (!server.is_empty()).then_some(server.as_str());
+                let excl = loop {
+                    match rotate_identity(&req.key_file, left) {
+                        Ok((_key, excl)) => break excl,
+                        Err(e) => {
+                            attempt = attempt.saturating_add(1);
+                            let wait = reconnect::backoff(attempt, &policy);
+                            warn!(error = %format!("{e:#}"), ?wait, "key rotation failed; retrying");
+                            if sleep_or_stop(wait, &mut stop).await {
+                                return Ok(());
+                            }
+                        }
+                    }
+                };
                 identity_exclude = excl.into_iter().next();
                 attempt = 0;
                 on_event(ConnEvent::NewIdentity);
@@ -952,6 +1146,30 @@ mod tests {
     }
 
     #[test]
+    fn kill_switch_permits_the_server_with_the_protocol_of_its_transport() {
+        let server: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let cp: SocketAddr = "198.51.100.1:8080".parse().unwrap();
+        for kind in [
+            TransportKind::Plain,
+            TransportKind::Obfs,
+            TransportKind::Quic,
+        ] {
+            assert_eq!(
+                permitted_endpoints(&[cp], Some((server, kind))),
+                [PermittedEndpoint::udp(server), PermittedEndpoint::tcp(cp)]
+            );
+        }
+        assert_eq!(
+            permitted_endpoints(&[cp], Some((server, TransportKind::Mimic))),
+            [PermittedEndpoint::tcp(server), PermittedEndpoint::tcp(cp)]
+        );
+        assert_eq!(
+            permitted_endpoints(&[cp], None),
+            [PermittedEndpoint::tcp(cp)]
+        );
+    }
+
+    #[test]
     fn rekey_context_built_only_for_single_hop_pq() {
         let server_pub = keys::public_from_secret(&keys::generate_secret());
         let reg = RegisterDeviceResponse {
@@ -968,6 +1186,7 @@ mod tests {
         };
         let req = ConnectRequest {
             control_plane: "http://cp".into(),
+            control_plane_addrs: Vec::new(),
             account: "1234 5678 9012 3456".into(),
             server: Some("us-1".into()),
             exit: None,

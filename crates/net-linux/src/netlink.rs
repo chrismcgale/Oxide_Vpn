@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures::TryStreamExt;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use rtnetlink::packet_route::route::{RouteMessage, RouteScope};
+use rtnetlink::packet_route::route::{RouteMessage, RouteScope, RouteType};
 use rtnetlink::{new_connection, Handle, LinkUnspec, RouteMessageBuilder};
 
 use crate::cmd::output;
@@ -172,6 +172,35 @@ impl Netlink {
         self.add_route_dev("8000::/1".parse().unwrap(), index).await
     }
 
+    /// Stop IPv6 from using the original default route while the tunnel carries only IPv4.
+    ///
+    /// The routes are `unreachable`, not routes into the tunnel: an application gets an error at
+    /// once and tries IPv4, instead of a wait for a timeout. They are not attached to the tunnel
+    /// interface, so [`Self::unblock_v6_default`] must remove them. After a crash they stay, and
+    /// the next connection finds and then removes them. Does nothing on a host without IPv6.
+    pub async fn block_v6_default(&self) -> io::Result<()> {
+        if !std::path::Path::new("/proc/net/if_inet6").exists() {
+            return Ok(());
+        }
+        for route in unreachable_v6_halves() {
+            match self.handle.route().add(route).execute().await {
+                Ok(()) => {}
+                Err(e) => match to_io(e) {
+                    e if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    e => return Err(e),
+                },
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the routes that [`Self::block_v6_default`] installs. Idempotent.
+    pub async fn unblock_v6_default(&self) {
+        for route in unreachable_v6_halves() {
+            let _ = self.handle.route().del(route).execute().await;
+        }
+    }
+
     /// Remove the split-default routes we installed (belt-and-suspenders; they also
     /// vanish when the tun interface is dropped).
     pub async fn clear_default_via_dev(&self, index: u32, v6: bool) {
@@ -184,6 +213,20 @@ impl Netlink {
             }
         }
     }
+}
+
+/// The two halves of the IPv6 address space. They outrank `::/0` by longest prefix, and a more
+/// specific route (the pinned endpoint, the local link) still outranks them.
+const V6_HALVES: [&str; 2] = ["::/1", "8000::/1"];
+
+fn unreachable_v6_halves() -> impl Iterator<Item = RouteMessage> {
+    V6_HALVES.iter().map(|half| {
+        let net: Ipv6Net = half.parse().expect("constant is a valid prefix");
+        RouteMessageBuilder::<Ipv6Addr>::new()
+            .destination_prefix(net.addr(), net.prefix_len())
+            .kind(RouteType::Unreachable)
+            .build()
+    })
 }
 
 /// The current IPv4 default route as `(gateway, egress interface name)`.

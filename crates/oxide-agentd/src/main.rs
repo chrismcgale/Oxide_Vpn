@@ -6,9 +6,10 @@
 //!
 //! Protocol: newline-delimited JSON, one request → one response (see `common::agent`).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -18,9 +19,12 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use oxide_client_core::{run_supervised, ConnEvent, ConnectRequest, ReconnectPolicy};
+use oxide_client_core::{
+    release_kill_switch, run_supervised, ConnEvent, ConnectRequest, ReconnectPolicy,
+};
 use oxide_common::agent::{AgentRequest, AgentResponse, ConnPhase, TunnelStatus, DEFAULT_SOCKET};
-use oxide_net::TunDevice;
+use oxide_control_client::ControlClient;
+use oxide_net::{shutdown_signal, TunDevice};
 use oxide_wg_core::EngineHandle;
 
 #[derive(Parser)]
@@ -59,6 +63,9 @@ struct Active {
     /// key and reconnect to a different exit.
     new_id: watch::Sender<u64>,
     task: JoinHandle<Result<()>>,
+    /// The control plane of this session and its addresses (empty without the kill switch).
+    control_plane: String,
+    control_plane_addrs: Vec<SocketAddr>,
 }
 
 #[derive(Default)]
@@ -88,8 +95,15 @@ async fn main() -> Result<()> {
     let state: State = Arc::new(Mutex::new(Agent::default()));
     let key_file = Arc::new(cli.key_file);
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
-        let (stream, _addr) = listener.accept().await?;
+        let (stream, _addr) = tokio::select! {
+            r = listener.accept() => r?,
+            // A stop of the service is a deliberate disconnect: restore routes and DNS, and
+            // remove the kill switch.
+            _ = &mut shutdown => return disconnect(&state).await,
+        };
         let state = state.clone();
         let key_file = key_file.clone();
         tokio::spawn(async move {
@@ -143,6 +157,7 @@ async fn dispatch(req: AgentRequest, state: &State, key_file: &Arc<PathBuf>) -> 
         } => {
             let req = ConnectRequest {
                 control_plane,
+                control_plane_addrs: Vec::new(), // `connect` fills this for the kill switch
                 account,
                 server,
                 exit,
@@ -220,8 +235,37 @@ async fn status(state: &State) -> TunnelStatus {
     }
 }
 
-async fn connect(state: &State, req: ConnectRequest, kill_switch: bool) -> Result<()> {
-    disconnect(state).await.ok();
+/// How long a DNS lookup may hold a connect request.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn connect(state: &State, mut req: ConnectRequest, kill_switch: bool) -> Result<()> {
+    if kill_switch {
+        // A change of server keeps the kill switch active, and that blocks DNS outside the
+        // tunnel. So find the control plane while the current session is still up.
+        let known = state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .and_then(|a| known_addrs(&a.control_plane, &a.control_plane_addrs, &req));
+        req.control_plane_addrs = match known {
+            Some(addrs) => addrs,
+            None => {
+                tokio::time::timeout(RESOLVE_TIMEOUT, ControlClient::resolve(&req.control_plane))
+                    .await
+                    .context("DNS did not answer")
+                    .and_then(|r| r)
+                    .context(
+                        "cannot find the control plane (an active kill switch blocks DNS; \
+                     disconnect first to remove it)",
+                    )?
+            }
+        };
+    }
+    stop_active(state).await;
+    if !kill_switch {
+        release_kill_switch().await?;
+    }
 
     // Always-on: the supervisor keeps the tunnel up across server death / network changes,
     // re-resolving and reconnecting as needed. `meta` and `handle` are shared cells it
@@ -231,6 +275,9 @@ async fn connect(state: &State, req: ConnectRequest, kill_switch: bool) -> Resul
     let handle: Arc<StdMutex<Option<EngineHandle<TunDevice>>>> = Arc::new(StdMutex::new(None));
     let (stop_tx, stop_rx) = watch::channel(false);
     let (new_id_tx, new_id_rx) = watch::channel(0u64);
+
+    let control_plane = req.control_plane.clone();
+    let control_plane_addrs = req.control_plane_addrs.clone();
 
     let meta_task = meta.clone();
     let phase_task = phase.clone();
@@ -281,6 +328,8 @@ async fn connect(state: &State, req: ConnectRequest, kill_switch: bool) -> Resul
         stop: stop_tx,
         new_id: new_id_tx,
         task,
+        control_plane,
+        control_plane_addrs,
     });
     Ok(())
 }
@@ -295,13 +344,55 @@ async fn new_identity(state: &State) -> Result<()> {
     Ok(())
 }
 
+/// The control-plane addresses that the current session already uses, if `req` is for the same
+/// control plane.
+fn known_addrs(url: &str, addrs: &[SocketAddr], req: &ConnectRequest) -> Option<Vec<SocketAddr>> {
+    (url == req.control_plane && !addrs.is_empty()).then(|| addrs.to_vec())
+}
+
+/// A deliberate disconnect: stop the tunnel, then remove the kill switch. This also removes a
+/// kill switch that a crashed agent left.
 async fn disconnect(state: &State) -> Result<()> {
+    stop_active(state).await;
+    release_kill_switch().await
+}
+
+/// Stop the current tunnel, if there is one. The kill switch, if active, stays active.
+async fn stop_active(state: &State) {
     let active = state.lock().await.active.take();
     if let Some(a) = active {
         let _ = a.stop.send(true);
         // Give the supervisor time to tear down the current tunnel, then ensure it's done.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), a.task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(6), a.task).await;
         info!("disconnected");
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_reused_only_for_the_same_control_plane() {
+        let req = |url: &str| ConnectRequest {
+            control_plane: url.into(),
+            control_plane_addrs: Vec::new(),
+            account: String::new(),
+            server: None,
+            exit: None,
+            entry: None,
+            country: None,
+            city: None,
+            key_file: PathBuf::new(),
+            mtu: None,
+            exclude: Vec::new(),
+            rekey_interval: None,
+        };
+        let addrs = ["198.51.100.1:443".parse().unwrap()];
+        let known = known_addrs("https://cp", &addrs, &req("https://cp"));
+        assert_eq!(known.as_deref(), Some(&addrs[..]));
+        assert!(known_addrs("https://cp", &addrs, &req("https://other")).is_none());
+        // A session without the kill switch has no stored addresses.
+        assert!(known_addrs("https://cp", &[], &req("https://cp")).is_none());
+    }
 }
