@@ -4,7 +4,9 @@
 //! WireGuard tunnel to the **exit** server's key but sends the ciphertext to the
 //! **entry** server, which blindly forwards it to the exit. The entry sees the client's
 //! address but only WireGuard ciphertext it can't decrypt; the exit sees the destination
-//! but the traffic appears to originate from the entry. No single server sees both ends.
+//! but the traffic appears to originate from the entry. So neither server alone sees both ends.
+//! Two servers that work together can, and so can the control plane: it knows the account, the
+//! entry and the exit. The relay is UDP only, so it cannot carry the `mimic` (TCP) transport.
 //!
 //! This relay is that forwarder. It listens on a port dedicated to one exit and, for
 //! each distinct client source address, opens a private upstream socket to the exit

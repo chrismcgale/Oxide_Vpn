@@ -436,13 +436,13 @@ async fn run(config_path: PathBuf) -> Result<()> {
         tokio::spawn(poll_control_plane(handle, cp, pq_seed));
     }
 
-    // Enforced no-logs (verifiable): all legitimate file setup (TUN, sockets, config read)
-    // is done, so from here the process can be made *unable* to write to disk. Applied
+    // No-disk-writes filter: all legitimate file setup (TUN, sockets, config read)
+    // is done, so from here the usual write calls can be denied (see the limits in the crate). Applied
     // across all tokio threads and inherited by any spawned later.
     if cfg.hardening.as_ref().is_some_and(|h| h.no_disk_writes) {
         oxide_seccomp::apply_no_disk_writes()
             .context("installing no-disk-writes seccomp filter")?;
-        info!("enforced no-logs: seccomp filter installed (process cannot write to disk)");
+        info!("seccomp filter installed: the usual calls to open or change a file are denied");
     }
 
     // Run until Ctrl-C / SIGTERM, then tear down host state (leave-no-trace).

@@ -1,10 +1,16 @@
-//! Enforced no-logs: a seccomp-BPF filter that makes a process **unable to write to disk**.
+//! A seccomp-BPF filter that denies the usual system calls for a write to disk.
 //!
-//! The no-logs posture is otherwise a *promise* (we audited that the data plane opens no
-//! files). This makes it an *enforcement*: after [`apply_no_disk_writes`] the kernel refuses
-//! any syscall that could create or write a file, so the server cannot log to disk even if
-//! it is compromised or coerced into trying. It is the strongest, concretely verifiable
-//! layer of "verifiable no-logs" — it doesn't ask you to trust us, it removes the capability.
+//! After [`apply_no_disk_writes`] the kernel denies the opens and the file system calls in the
+//! list below, so a logging library or a coding error cannot start a log file. It is off by
+//! default (`[hardening] no_disk_writes`), and `provision` does not turn it on.
+//!
+//! **It does not contain a compromised process.** The filter is a deny list with known gaps:
+//!   * `io_uring` can open and write a file, because `io_uring_setup` is permitted.
+//!   * `renameat` is permitted (only `rename` and `renameat2` are denied).
+//!   * A file descriptor that is open before the filter starts stays usable. Standard output can
+//!     go to journald, which can store it on disk.
+//!
+//! An allow list would close these gaps. Until then, do not describe this as proof of no logs.
 //!
 //! ## Why we filter `openat` flags, not `write`
 //! seccomp matches on the syscall number and its **register arguments** only — it cannot
@@ -14,8 +20,8 @@
 //! or create one*, inspecting the `flags` argument (a register value seccomp **can** read):
 //! any `openat`/`open` requesting write access (`O_WRONLY`/`O_RDWR`), creation (`O_CREAT`,
 //! `O_TMPFILE`), plus the filesystem-mutating calls (`creat`, `unlinkat`, `renameat2`,
-//! `mkdirat`, `truncate`, …). With no writable fd ever obtainable, a later `write()` to a
-//! file is impossible — while sockets (created by `socket`, not `open`) and read-only opens
+//! `mkdirat`, `truncate`, …). Without a writable fd from these calls, a later `write()` has no
+//! file to go to, while sockets (created by `socket`, not `open`) and read-only opens
 //! keep working. Denied calls return `EPERM` (not a kill), so the process degrades safely
 //! rather than crashing on an unexpected attempt; a stricter kill-on-violation posture is a
 //! one-line change ([`SeccompAction::KillProcess`]).
@@ -24,9 +30,9 @@
 //! Apply this **after** the process has opened everything it legitimately needs (TUN device,
 //! sockets, config read) and right before entering the packet loop — the daemon opens
 //! `/dev/net/tun` with `O_RDWR` at startup, which this policy (correctly) forbids, so the
-//! gate must close only once setup is done. From that point on, no disk writes are possible.
+//! gate must close only once setup is done.
 //!
-//! Verifiable **without root**: `seccompiler` installs the filter under `PR_SET_NO_NEW_PRIVS`
+//! The test needs no root: `seccompiler` installs the filter under `PR_SET_NO_NEW_PRIVS`
 //! (no privilege needed), and the test forks a child, applies the filter, and asserts a file
 //! create is refused with `EPERM` while a socket and a read-only open still succeed.
 

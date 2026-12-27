@@ -64,7 +64,7 @@ enum Cmd {
         /// program fails; Ctrl-C (or SIGTERM) removes it, and so does `oxide-client unblock`.
         #[arg(long)]
         kill_switch: bool,
-        /// Rotate the post-quantum PSK every N seconds for forward secrecy (single-hop + PQ
+        /// Rotate the post-quantum PSK every N seconds (single-hop + PQ
         /// only). Omit to disable. E.g. `--rekey-secs 3600`.
         #[arg(long)]
         rekey_secs: Option<u64>,
