@@ -14,7 +14,7 @@
 //!
 //! What is stored: account numbers; per device the public key, server, tunnel IP, post-quantum
 //! ciphertext and creation time; per mesh device also its real endpoint. No traffic data. The
-//! SQLite file is not encrypted; its mode is 0600.
+//! SQLite file is not encrypted; its mode is 0600. `THREAT_MODEL.md` has the full list.
 
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
