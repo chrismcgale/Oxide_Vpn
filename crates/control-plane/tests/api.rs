@@ -871,3 +871,154 @@ async fn reregistration_updates_pq_ciphertext_for_rekey() {
         "re-registration must store the rotated ciphertext"
     );
 }
+
+/// Serve a control plane with servers `a`, `b` and `c`, each on its own subnet.
+/// Returns the client and the `(a, b, c)` server tokens.
+async fn three_servers() -> (ControlClient, [String; 3]) {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let mut tokens = Vec::new();
+    for (id, endpoint, cidr) in [
+        ("a", "203.0.113.1:51820", "10.1.0.0/24"),
+        ("b", "203.0.113.2:51820", "10.2.0.0/24"),
+        ("c", "203.0.113.3:51820", "10.3.0.0/30"), // one device only
+    ] {
+        let public_key = public_from_secret(&generate_secret()).to_base64();
+        let token = add_server(
+            &pool,
+            NewServer {
+                id,
+                public_key: &public_key,
+                endpoint,
+                cidr: cidr.parse().unwrap(),
+                country: None,
+                city: None,
+                capacity: 0,
+                dns: None,
+                obfuscation_key: None,
+                pq_public_key: None,
+                transport: None,
+                daita: false,
+            },
+        )
+        .await
+        .unwrap();
+        tokens.push(token);
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { serve(listener, AppState::new(pool)).await.unwrap() });
+    (
+        ControlClient::new(&format!("http://{addr}")),
+        tokens.try_into().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn device_moves_to_a_second_server_and_leaves_the_first() {
+    let (cc, [token_a, token_b, _]) = three_servers().await;
+    let account = cc.create_account().await.unwrap();
+    let dev = public_from_secret(&generate_secret());
+
+    // `b` already has a device on the address that `dev` has on `a`, so a copied host part
+    // would collide.
+    let other = public_from_secret(&generate_secret());
+    cc.register_device(&account, other, "b", None)
+        .await
+        .unwrap();
+
+    let on_a = cc
+        .register_device(&account, dev, "a", Some("ct-for-a"))
+        .await
+        .unwrap();
+    assert_eq!(on_a.assigned_ip, "10.1.0.2/24");
+
+    // Same key, second server: the address, endpoint and ciphertext are all the second one's.
+    let on_b = cc
+        .register_device(&account, dev, "b", Some("ct-for-b"))
+        .await
+        .unwrap();
+    assert_eq!(on_b.assigned_ip, "10.2.0.3/24");
+    assert_eq!(on_b.server.endpoint, "203.0.113.2:51820");
+
+    assert!(cc.fetch_peers("a", &token_a).await.unwrap().is_empty());
+    let peers_b = cc.fetch_peers("b", &token_b).await.unwrap();
+    let moved = peers_b.iter().find(|p| p.public_key == dev).unwrap();
+    assert_eq!(moved.allowed_ips, ["10.2.0.3/32"]);
+    assert_eq!(moved.pq_ciphertext.as_deref(), Some("ct-for-b"));
+
+    // The device can go back, and a device of another account cannot take the key.
+    let back = cc.register_device(&account, dev, "a", None).await.unwrap();
+    assert_eq!(back.assigned_ip, "10.1.0.2/24");
+    let thief = cc.create_account().await.unwrap();
+    assert!(cc.register_device(&thief, dev, "b", None).await.is_err());
+    assert_eq!(cc.fetch_peers("a", &token_a).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn device_moves_from_single_hop_to_multihop() {
+    let (cc, [token_a, token_b, _]) = three_servers().await;
+    let account = cc.create_account().await.unwrap();
+    let dev = public_from_secret(&generate_secret());
+    cc.register_device(&account, dev, "a", None).await.unwrap();
+
+    // An unknown entry fails and must leave the device where it is.
+    assert!(cc
+        .register_device_multihop(&account, dev, "missing", "b", None)
+        .await
+        .is_err());
+    assert_eq!(cc.fetch_peers("a", &token_a).await.unwrap().len(), 1);
+
+    // Entry `a`, exit `b`: the peer goes to the exit and the endpoint is the entry relay.
+    let reg = cc
+        .register_device_multihop(&account, dev, "a", "b", None)
+        .await
+        .unwrap();
+    assert_eq!(reg.assigned_ip, "10.2.0.2/24");
+    assert!(reg.server.endpoint.starts_with("203.0.113.1:"));
+    assert!(cc.fetch_peers("a", &token_a).await.unwrap().is_empty());
+    assert_eq!(cc.fetch_peers("b", &token_b).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_move_keeps_the_device_on_its_server() {
+    let (cc, [token_a, _, token_c]) = three_servers().await;
+    let account = cc.create_account().await.unwrap();
+    let first = public_from_secret(&generate_secret());
+    let dev = public_from_secret(&generate_secret());
+    cc.register_device(&account, first, "c", None)
+        .await
+        .unwrap();
+    cc.register_device(&account, dev, "a", None).await.unwrap();
+
+    // `c` has no free address.
+    assert!(cc.register_device(&account, dev, "c", None).await.is_err());
+    assert_eq!(cc.fetch_peers("a", &token_a).await.unwrap().len(), 1);
+    assert_eq!(cc.fetch_peers("c", &token_c).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_moves_get_distinct_ips() {
+    let (cc, [token_a, token_b, _]) = three_servers().await;
+    let account = cc.create_account().await.unwrap();
+    let devices: Vec<_> = (0..12)
+        .map(|_| public_from_secret(&generate_secret()))
+        .collect();
+    for dev in &devices {
+        cc.register_device(&account, *dev, "a", None).await.unwrap();
+    }
+
+    let cc = std::sync::Arc::new(cc);
+    let moves: Vec<_> = devices
+        .iter()
+        .map(|dev| {
+            let (cc, account, dev) = (cc.clone(), account.clone(), *dev);
+            tokio::spawn(async move { cc.register_device(&account, dev, "b", None).await })
+        })
+        .collect();
+    let mut ips = std::collections::HashSet::new();
+    for m in moves {
+        assert!(ips.insert(m.await.unwrap().unwrap().assigned_ip));
+    }
+    assert!(cc.fetch_peers("a", &token_a).await.unwrap().is_empty());
+    assert_eq!(cc.fetch_peers("b", &token_b).await.unwrap().len(), 12);
+}

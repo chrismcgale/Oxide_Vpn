@@ -15,6 +15,8 @@ use oxide_wg_core::EngineStats;
 #[derive(Debug, Clone, Copy)]
 pub struct ReconnectPolicy {
     /// If no handshake completes within this after a (re)connect, the endpoint is unreachable.
+    /// A server learns a new or moved device on its next control-plane poll (15 s by default),
+    /// and WireGuard retries a handshake every 5 s, so this must be more than 20 s.
     pub connect_timeout: Duration,
     /// Once established, a handshake age beyond this (rekey failed repeatedly) means dead.
     /// Kept above WireGuard's ~120 s rekey + retransmits so a healthy tunnel is never flagged.
@@ -31,7 +33,7 @@ pub struct ReconnectPolicy {
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         ReconnectPolicy {
-            connect_timeout: Duration::from_secs(20),
+            connect_timeout: Duration::from_secs(30),
             stale_after: Duration::from_secs(150),
             poll: Duration::from_secs(2),
             backoff_min: Duration::from_secs(1),
@@ -168,6 +170,20 @@ pub async fn signalled(mut signal: tokio::sync::watch::Receiver<u64>, last: u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device that moves to a second server must get enough time for that server to poll.
+    #[test]
+    fn connect_timeout_covers_the_default_server_poll() {
+        let key = oxide_common::keys::generate_secret().to_base64();
+        let cfg = oxide_common::Config::from_toml_str(&format!(
+            "[interface]\nprivate_key = \"{key}\"\naddress = \"10.8.0.1/24\"\n\
+             [control_plane]\nurl = \"http://cp\"\nserver_id = \"s\"\ntoken = \"t\"\n"
+        ))
+        .unwrap();
+        let poll = Duration::from_secs(cfg.control_plane.unwrap().poll_interval_secs);
+        let handshake_retry = Duration::from_secs(5); // WireGuard REKEY_TIMEOUT
+        assert!(ReconnectPolicy::default().connect_timeout > poll + handshake_retry);
+    }
 
     fn stats_with_age(age: Option<u64>) -> EngineStats {
         EngineStats {

@@ -11,7 +11,7 @@
 # The ghosts have unreachable endpoints, so tunnels never actually come up — that's fine:
 # run_supervised installs routing and emits "connecting server=<id>" before the (doomed)
 # handshake, and SIGUSR1 tears the attempt down regardless. We keep the whole run well under
-# the 20s connect_timeout so the exit switch can ONLY be the new-identity action, never a
+# the 30s connect_timeout so the exit switch can ONLY be the new-identity action, never a
 # natural link-dead failover.
 #
 # Requires root.  Run:  sudo bash scripts/netns-newidentity-test.sh
@@ -82,7 +82,7 @@ exit_from() {
         | grep -oE '"[^"]+"' | tr -d '"'
 }
 
-sleep 5   # let it select + start attempting the first exit (well under connect_timeout=20s)
+sleep 5   # let it select + start attempting the first exit (well under connect_timeout=30s)
 KEY_BEFORE=$(cat "$KEYFILE" 2>/dev/null || true)
 FIRST=$(exit_from <"$DIR/cli.log" || true)
 echo "  first exit: ${FIRST:-<none>}   key(before)=${KEY_BEFORE:0:12}…"
