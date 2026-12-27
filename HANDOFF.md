@@ -3,7 +3,7 @@
 > **Current status.** Branch `fix/leaks-failover-claims`, from `rearchitect-wireguard`. It fixes
 > failover with one device key, the leaks during a reconnect and on IPv6, `mimic` with the kill
 > switch, the teardown after an error, and the mode of secret files. The README and the crate docs
-> now state the limit of each claim. 204 tests, plus 3 that need a private network namespace.
+> now state the limit of each claim. 204 tests, plus 4 that need a private network namespace.
 > `scripts/netns-leak-test.sh` is new and needs its first run as root before a merge. The sections
 > below this block are history.
 
