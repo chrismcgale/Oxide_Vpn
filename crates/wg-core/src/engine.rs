@@ -474,7 +474,10 @@ impl<T: TunQueue> Engine<T> {
                         shared.daita_tx_cover.fetch_add(1, Ordering::Relaxed);
                     }
                     let _ = shared.transport.send_to(&cell, ep).await;
-                    *fire_at = now + machine.next_delay(was_real);
+                    // Count from the planned time, not from `now`: the timer always wakes a little
+                    // late, and those errors would add up to a lower rate. After a long stop,
+                    // continue from `now` and send no burst.
+                    *fire_at = (*fire_at + machine.next_delay(was_real)).max(now);
                 }
                 next_deadline = Some(match next_deadline {
                     Some(d) => d.min(*fire_at),

@@ -1213,6 +1213,45 @@ async fn the_old_session_ends_with_the_overlap() {
     assert_eq!((up, down), (50, 50), "the server never got the new PSK");
 }
 
+/// The timer wakes a little late for each slot. Those errors must not add up to a lower rate.
+#[tokio::test]
+async fn daita_keeps_the_configured_cell_rate() {
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (tun, _inject, _capture) = MockTun::pair();
+    let engine = Engine::build(
+        &generate_secret(),
+        vec![PeerParams {
+            public_key: public_from_secret(&generate_secret()),
+            preshared_key: None,
+            endpoint: Some(sink.local_addr().unwrap()),
+            allowed_ips: vec!["10.8.0.0/24".parse().unwrap()],
+            persistent_keepalive: None,
+        }],
+        Transport::obfuscated(udp, [0x7c; 32]),
+        tun,
+    )
+    .with_daita(Daita::shaping(
+        oxide_daita::DEFAULT_CELL_SIZE,
+        Duration::from_millis(5),
+    ));
+    let handle = engine.handle();
+    tokio::spawn(engine.run());
+    let cells = || {
+        let s = handle.stats();
+        s.daita_tx_real + s.daita_tx_cover
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (start, before) = (std::time::Instant::now(), cells());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let expected = start.elapsed().as_secs_f64() * 200.0;
+    let sent = (cells() - before) as f64;
+    assert!(
+        (sent / expected - 1.0).abs() < 0.05,
+        "{sent} cells, expected {expected:.0}"
+    );
+}
+
 #[tokio::test]
 async fn tunnel_works_with_adaptive_daita_pacing() {
     // 4A: the client shapes egress with the ADAPTIVE pacer (jittered timing + idle taper) instead

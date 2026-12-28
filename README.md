@@ -75,7 +75,8 @@ cells also when there is no traffic. One run for each panel.*
 so each one also gives a fragment of 29 bytes. With DAITA all packets have one size.*
 
 DAITA is slow by design. It sends a fixed-size cell at a fixed rate, so the packet rate does not
-follow the traffic. The default rate is approximately 2.3 Mbit/s.
+follow the traffic. The default rate is approximately 2.3 Mbit/s. A packet that waits
+more than 200 ms for a cell is dropped, so that a full tunnel does not add seconds of delay.
 
 The project page on the portfolio site is
 [mcgale.dev: Oxide VPN](https://chrismcgale.github.io/projects/oxide-vpn.html).
