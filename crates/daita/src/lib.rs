@@ -38,6 +38,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rand_core::{OsRng, RngCore};
 
@@ -61,10 +62,14 @@ pub const DEFAULT_CELL_SIZE: usize = 1440;
 /// per direction — a deliberate trade of bandwidth for a flat traffic profile.
 pub const DEFAULT_SLOT_MS: u64 = 5;
 
-/// How many pending real datagrams the shaper buffers before dropping the oldest. Bounds
-/// added latency to `max_queue * slot`; beyond it the constant rate is the ceiling and
-/// excess is shed (like any rate limiter).
+/// How many pending real datagrams the shaper buffers before it drops the oldest. This limits
+/// the memory. [`MAX_QUEUE_DELAY`] is usually the lower limit.
 pub const DEFAULT_MAX_QUEUE: usize = 1024;
+
+/// A real datagram that waited longer than this is dropped. A sender with more data than the cell
+/// rate then sees loss quickly and slows down. With a limit by number only, TCP fills the whole
+/// queue (1024 cells of 5 ms are 5 s) and its timers expire.
+pub const MAX_QUEUE_DELAY: Duration = Duration::from_millis(200);
 
 /// The largest WireGuard datagram that fits in a cell of `cell_size`.
 pub fn max_payload(cell_size: usize) -> usize {
@@ -130,7 +135,8 @@ pub fn parse(cell: &[u8]) -> Option<Cell> {
 pub struct Shaper {
     cell_size: usize,
     max_queue: usize,
-    queue: Mutex<VecDeque<Vec<u8>>>,
+    /// Each datagram with the time at which it came in.
+    queue: Mutex<VecDeque<(Instant, Vec<u8>)>>,
 }
 
 impl Shaper {
@@ -146,6 +152,10 @@ impl Shaper {
     /// was dropped: oversized (won't fit a cell), or the queue was full (the oldest pending
     /// datagram is evicted to bound latency — the slot rate is the tunnel's ceiling).
     pub fn enqueue(&self, datagram: Vec<u8>) -> bool {
+        self.enqueue_at(datagram, Instant::now())
+    }
+
+    fn enqueue_at(&self, datagram: Vec<u8>, now: Instant) -> bool {
         if datagram.len() > max_payload(self.cell_size) {
             return false;
         }
@@ -156,14 +166,25 @@ impl Shaper {
         } else {
             false
         };
-        q.push_back(datagram);
+        q.push_back((now, datagram));
         !dropped
     }
 
     /// Produce exactly one cell for this slot: the oldest queued real datagram if any,
-    /// otherwise a cover cell. Always returns `cell_size` bytes.
+    /// otherwise a cover cell. Drops the datagrams that waited more than [`MAX_QUEUE_DELAY`].
+    /// Always returns `cell_size` bytes.
     pub fn next_cell(&self) -> Vec<u8> {
-        let datagram = self.queue.lock().unwrap().pop_front();
+        self.next_cell_at(Instant::now())
+    }
+
+    fn next_cell_at(&self, now: Instant) -> Vec<u8> {
+        let datagram = {
+            let mut q = self.queue.lock().unwrap();
+            while q.front().is_some_and(|(t, _)| now - *t > MAX_QUEUE_DELAY) {
+                q.pop_front();
+            }
+            q.pop_front().map(|(_, d)| d)
+        };
         match datagram {
             // frame_real only fails on oversize, which enqueue already rejects; fall back
             // to cover rather than ever emitting a wrong-sized cell.
@@ -284,6 +305,29 @@ mod tests {
         // "a" was evicted; "b" then "c" remain.
         assert_eq!(parse(&shaper.next_cell()), Some(Cell::Real(b"b".to_vec())));
         assert_eq!(parse(&shaper.next_cell()), Some(Cell::Real(b"c".to_vec())));
+    }
+
+    #[test]
+    fn a_full_queue_delays_no_datagram_more_than_the_limit() {
+        // Two datagrams come in for each slot, so the sender is two times too fast.
+        let slot = Duration::from_millis(DEFAULT_SLOT_MS);
+        let shaper = Shaper::new(CELL, DEFAULT_MAX_QUEUE);
+        let start = Instant::now();
+        let mut longest = Duration::ZERO;
+        for i in 0..2000u32 {
+            let now = start + slot * i;
+            for _ in 0..2 {
+                shaper.enqueue_at(i.to_be_bytes().to_vec(), now);
+            }
+            let Some(Cell::Real(d)) = parse(&shaper.next_cell_at(now)) else {
+                panic!("a slot with waiting data carried cover");
+            };
+            let sent = start + slot * u32::from_be_bytes(d.try_into().unwrap());
+            longest = longest.max(now - sent);
+        }
+        assert!(longest <= MAX_QUEUE_DELAY, "{longest:?}");
+        // The queue still absorbs a short burst.
+        assert!(longest > MAX_QUEUE_DELAY / 2, "{longest:?}");
     }
 
     #[test]

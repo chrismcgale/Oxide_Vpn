@@ -11,10 +11,9 @@
 1. **Real deployment.** Run `oxide-serverd` + control plane on a VPS; use it daily from
    this laptop; prove the exit with `curl ifconfig.co`. Removes the README limit "only in
    test environments".
-2. **DAITA usability.** The default is about 2.3 Mbit/s (1440 B every 5 ms), and the queue
-   holds 1024 cells, which is about 5 s of delay (bufferbloat: TCP times out). Cap the
-   queue by time (about 200 ms), and let the rate follow demand inside a padding budget
-   (the maybenot model) instead of a fixed ceiling. Measure with `netns-bench.sh`.
+2. **DAITA usability.** The queue limit is done (200 ms). The rate is still fixed at about
+   2.3 Mbit/s (1440 B every 5 ms). Let it follow demand inside a padding budget (the
+   maybenot model).
 3. **Data-plane throughput.** 1.6 Gbit/s on one stream. Batch UDP I/O (`recvmmsg` and
    `sendmmsg`, UDP GSO and GRO), and use a multi-queue TUN with one worker per queue.
    Compare against kernel WireGuard in `netns-bench.sh` (needs the `wireguard` module).
