@@ -39,11 +39,12 @@ fn underlay() {
     for link in links.lines() {
         let name = link.split([':', '@']).nth(1).unwrap().trim();
         assert!(
-            ["lo", "veth0", "veth1"].contains(&name),
+            ["lo", "veth0", "veth1", "guest0"].contains(&name),
             "found {name}: run this test in a new network namespace (see the top of the file)"
         );
     }
     let _ = sh("ip link del veth0");
+    let _ = sh("ip link del guest0");
     sh("ip link set lo up
         ip link add veth0 type veth peer name veth1
         ip addr add 10.50.0.2/24 dev veth0
@@ -70,6 +71,7 @@ fn config(transport: &str, endpoint: &str) -> (Config, Vec<PeerParams>) {
         "[interface]
          private_key = \"{}\"
          address = \"10.8.0.2/24\"
+         keep_system_dns = true
          transport = \"{transport}\"
          obfuscation_key = \"{}\"
          [[peer]]
@@ -195,4 +197,141 @@ async fn kill_switch_replaces_its_rules_and_drops_the_rest() {
     release_kill_switch().await.unwrap();
     release_kill_switch().await.unwrap(); // idempotent
     assert!(send(old).is_ok());
+}
+
+/// A network namespace behind the host, like a container: 10.60.0.2 on `guest0`.
+struct Guest(std::process::Child);
+
+impl Guest {
+    fn new() -> Self {
+        let child = Command::new("unshare").args(["-n", "sleep", "120"]).spawn();
+        let guest = Guest(child.unwrap());
+        // `unshare` needs a moment to enter the new namespace.
+        let own = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let theirs = format!("/proc/{}/ns/net", guest.0.id());
+        while std::fs::read_link(&theirs).unwrap() == own {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sh(&format!(
+            "ip link add guest0 type veth peer name eth0 netns {}
+            ip addr add 10.60.0.1/24 dev guest0
+            ip link set guest0 up
+            sysctl -qw net.ipv4.ip_forward=1
+            ip neigh replace 10.50.0.1 lladdr 02:00:00:00:00:01 dev veth0",
+            guest.0.id()
+        ))
+        .unwrap();
+        guest.sh("ip addr add 10.60.0.2/24 dev eth0
+            ip link set eth0 up
+            ip route add default via 10.60.0.1");
+        guest
+    }
+
+    fn sh(&self, cmd: &str) {
+        let pid = self.0.id().to_string();
+        let out = Command::new("nsenter")
+            .args(["-t", &pid, "-n", "sh", "-ec", cmd])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// Send 50 datagrams to the internet. Returns how many left the host on `veth0`.
+    fn send_out(&self) -> u64 {
+        let sent = || -> u64 {
+            let line = sh("ip -s -j link show veth0").unwrap();
+            let tx = line.split("\"tx\":").nth(1).unwrap();
+            let packets = tx.split("\"packets\":").nth(1).unwrap();
+            let digits: String = packets.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().unwrap()
+        };
+        let before = sent();
+        self.sh("python3 -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(50): s.sendto(b\"x\", (\"192.0.2.1\", 9))'");
+        std::thread::sleep(Duration::from_millis(100));
+        sent() - before
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+#[ignore = "installs firewall rules; run in a private network namespace"]
+async fn kill_switch_blocks_traffic_that_the_host_forwards() {
+    underlay();
+    let guest = Guest::new();
+    assert!(guest.send_out() >= 50, "the test cannot see a leak");
+
+    let server: SocketAddr = "10.50.0.3:51820".parse().unwrap();
+    killswitch::enable("oxide0", &[PermittedEndpoint::udp(server)]).unwrap();
+    // The kernel can send some packets of its own, for example IPv6 router solicitations.
+    let leaked = guest.send_out();
+    assert!(leaked < 10, "{leaked} packets of the guest left the host");
+
+    release_kill_switch().await.unwrap();
+    assert!(guest.send_out() >= 50);
+}
+
+/// After `kill -9`, the route to the server and the IPv6 block stay. They must not stop the next
+/// connection, and `unblock` must remove them.
+#[tokio::test]
+#[ignore = "changes routes; run in a private network namespace"]
+async fn a_crash_does_not_stop_the_next_connection() {
+    underlay();
+    let before = routes();
+    let connect_and_crash = || async {
+        let (cfg, peers) = config("plain", "10.50.0.3:51820");
+        let (up, ready) = tokio::sync::oneshot::channel::<()>();
+        let tunnel = run_tunnel(
+            &cfg.interface,
+            peers,
+            None,
+            None,
+            std::future::pending(),
+            move |_| up.send(()).unwrap(),
+        );
+        tokio::select! {
+            r = tunnel => panic!("the tunnel did not start: {r:?}"),
+            _ = ready => {} // the drop of `tunnel` does no teardown, like a crash
+        }
+    };
+    connect_and_crash().await;
+    assert!(routes().contains("10.50.0.3 via 10.50.0.1"), "{}", routes());
+    connect_and_crash().await;
+    release_kill_switch().await.unwrap();
+    // The interface disappears when the last engine task ends.
+    for _ in 0..50 {
+        if routes() == before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(routes(), before);
+}
+
+#[tokio::test]
+#[ignore = "changes routes; run in a private network namespace"]
+async fn a_full_tunnel_without_dns_is_refused() {
+    underlay();
+    let before = routes();
+    let (mut cfg, peers) = config("plain", "10.50.0.3:51820");
+    cfg.interface.keep_system_dns = false;
+    let error = run_tunnel(
+        &cfg.interface,
+        peers,
+        None,
+        None,
+        std::future::pending(),
+        |_| panic!("started"),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("DNS"), "{error:#}");
+    assert_eq!(routes(), before);
 }

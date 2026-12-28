@@ -119,6 +119,7 @@ async fn a_new_identity_gets_the_interface_again() {
             .arg(&socket)
             .arg("--key-file")
             .arg(dir.join("device.key"))
+            .arg("--keep-system-dns") // `/etc` is not in the private namespace
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),

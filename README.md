@@ -88,9 +88,9 @@ The project page on the portfolio site is
 | Feature | What it does | Limit |
 |---------|--------------|-------|
 | Full tunnel | IPv4 goes to the server, which applies NAT. | The control plane gives only IPv4 addresses. The client makes the IPv6 default route unreachable, so IPv6 does not go around the tunnel. Networks on the local link stay direct. |
-| Kill switch (`--kill-switch`) | An nftables rule set drops all other IPv4 and IPv6 output. It is active before the first request and across each reconnect, server change, error and crash. | Off by default. Without it, traffic uses the normal route during a reconnect. The first DNS lookup of the control plane occurs before it starts. DHCP and ARP are not blocked. |
+| Kill switch (`--kill-switch`) | An nftables rule set drops all other IPv4 and IPv6 traffic that the host sends or forwards (containers, virtual machines). It is active before the first request and across each reconnect, server change, error and crash. | Off by default. Without it, traffic uses the normal route during a reconnect. The first DNS lookup of the control plane occurs before it starts. DHCP and ARP are not blocked. While it is active, networks behind the host cannot reach each other through the host. |
 | Reconnect | A new server after a lost link, with backoff. The client chooses the lowest load, and then the shortest delay. The device key can stay the same. | WireGuard needs up to 150 s to show that an active link is dead. The kill switch blocks the delay probes, so with it the first of the equal servers is used. |
-| DNS | `systemd-resolved`, or `/etc/resolv.conf`. | A NetworkManager setup without `systemd-resolved` can put its own server back. |
+| DNS | A full tunnel always changes the resolver, through `systemd-resolved` or `/etc/resolv.conf`, to the DNS address of the server. | If the operator gives no DNS address, the client uses the tunnel address of the server. DNS fails if there is no resolver, but it does not leak. `--keep-system-dns` turns this off. A NetworkManager setup without `systemd-resolved` can put its own server back. |
 | Split tunnel | Include or exclude networks. | By address, not by application. Not with the kill switch. |
 
 ![State diagram: the kill switch is active from connect to disconnect](docs/figures/kill_switch.svg)
@@ -98,7 +98,8 @@ The project page on the portfolio site is
 *Diagram. With `--kill-switch`, the rules stay active in all states in the grey area.*
 
 A deliberate disconnect removes the kill switch: Ctrl-C, SIGTERM, or a disconnect in the TUI.
-After a crash it stays, and `sudo oxide-client unblock` removes it.
+After a crash it stays, and `sudo oxide-client unblock` removes it. This also restores the routes
+and the DNS configuration.
 
 ### Control plane
 

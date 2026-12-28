@@ -64,6 +64,9 @@ enum Cmd {
         /// program fails; Ctrl-C (or SIGTERM) removes it, and so does `oxide-client unblock`.
         #[arg(long)]
         kill_switch: bool,
+        /// Do not change the DNS configuration. The DNS queries can then go around the tunnel.
+        #[arg(long)]
+        keep_system_dns: bool,
         /// Rotate the post-quantum PSK every N seconds (single-hop + PQ
         /// only). Omit to disable. E.g. `--rekey-secs 3600`.
         #[arg(long)]
@@ -84,7 +87,7 @@ enum Cmd {
         #[arg(long)]
         mtu: Option<u32>,
     },
-    /// Remove the kill switch that a failed or killed client left active.
+    /// Remove the kill switch, the routes and the DNS configuration that a killed client left.
     Unblock,
     /// Create a new anonymous account via the control plane and print it.
     Account {
@@ -187,6 +190,7 @@ async fn main() -> Result<()> {
             key_file,
             mtu,
             kill_switch,
+            keep_system_dns,
             rekey_secs,
         } => {
             let req = ConnectRequest {
@@ -200,6 +204,7 @@ async fn main() -> Result<()> {
                 city,
                 key_file,
                 mtu,
+                keep_system_dns,
                 exclude: Vec::new(),
                 measure_delay: true,
                 rekey_interval: rekey_secs.map(std::time::Duration::from_secs),

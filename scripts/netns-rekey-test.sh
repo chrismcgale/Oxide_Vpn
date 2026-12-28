@@ -119,7 +119,7 @@ echo "  account: ${ACCT:0:4}…"
 # two ends rotate at different times.
 ip netns exec "$CLI" env RUST_LOG=info "$CLIENT" connect \
     --control-plane "$CPURL" --account "$ACCT" --server srv-pq --key-file "$KEYFILE" \
-    --rekey-secs 8 >"$DIR/cli.log" 2>&1 &
+    --rekey-secs 8 --keep-system-dns >"$DIR/cli.log" 2>&1 &
 CLI_PID=$!
 
 echo "== wait for the handshake =="

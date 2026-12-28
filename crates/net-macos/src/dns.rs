@@ -74,6 +74,11 @@ pub fn restore(guard: DnsGuard) {
     }
 }
 
+/// Restore the configuration of a crashed client. Not implemented on this platform.
+pub fn recover() -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

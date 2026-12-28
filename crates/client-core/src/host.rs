@@ -57,14 +57,22 @@ impl HostState {
     }
 }
 
-/// Remove the kill switch, and the IPv6 block that a crashed client can leave. Call this only
+/// Undo what a crashed client left on the host: its routes and its DNS configuration. The kill
+/// switch stays.
+pub(crate) async fn recover(nl: &Netlink) -> Result<()> {
+    nl.remove_own_routes()
+        .await
+        .context("removing old routes")?;
+    dns::recover().context("restoring the DNS configuration")
+}
+
+/// Remove the kill switch, and the routes and DNS configuration that a crashed client can leave. Call this only
 /// when the user disconnects: `run_tunnel` and `run_supervised` leave the kill switch active.
 /// Idempotent.
 pub async fn release_kill_switch() -> Result<()> {
     killswitch::disable().context("removing the kill switch")?;
     let nl = Netlink::connect().context("opening netlink")?;
-    nl.unblock_v6_default().await;
-    Ok(())
+    recover(&nl).await
 }
 
 /// The privileged operations of the supervisor. Tests replace this to run it without root.

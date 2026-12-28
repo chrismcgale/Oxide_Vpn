@@ -177,6 +177,7 @@ fn request(control_plane: String, account: String, dir: &TestDir) -> ConnectRequ
         city: None,
         key_file: dir.0.join("device.key"),
         mtu: None,
+        keep_system_dns: false,
         exclude: Vec::new(),
         measure_delay: false, // no packets to SERVER_A or SERVER_B
         rekey_interval: None,

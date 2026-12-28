@@ -60,6 +60,8 @@ pub struct ConnectRequest {
     pub city: Option<String>,
     pub key_file: PathBuf,
     pub mtu: Option<u32>,
+    /// Do not change the DNS configuration. The queries can then go around the tunnel.
+    pub keep_system_dns: bool,
     /// Server ids to avoid when auto-selecting (used on reconnect to skip a just-failed
     /// server). Ignored when an explicit `server`/`exit` is set.
     pub exclude: Vec<String>,
@@ -177,7 +179,11 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
     };
     info!(assigned_ip = %reg.assigned_ip, endpoint = %reg.server.endpoint, "device registered");
 
-    let (iface, peer) = resolve_registration(device_key, &reg, req.mtu, psk)?;
+    let (mut iface, peer) = resolve_registration(device_key, &reg, req.mtu, psk)?;
+    if req.keep_system_dns {
+        iface.dns = None;
+        iface.keep_system_dns = true;
+    }
     Ok(Resolved {
         iface,
         peers: vec![peer],
@@ -265,6 +271,7 @@ pub async fn resolve_mesh(req: &MeshRequest) -> Result<Resolved> {
         listen_port: Some(req.endpoint.port()),
         mtu: req.mtu,
         dns: None,
+        keep_system_dns: false,
         obfuscation_key: None,
         pq_private_seed: None,
         decoy_backend: None,
@@ -316,6 +323,18 @@ pub fn resolve_registration(
         .parse()
         .with_context(|| format!("bad server endpoint: {}", reg.server.endpoint))?;
 
+    // The registration is always for a full tunnel, so there must be a resolver inside it. Without
+    // one from the operator, use the server itself: if it has no resolver, DNS fails and does not
+    // leak.
+    let dns = match &reg.dns {
+        Some(dns) => dns.parse().with_context(|| format!("bad dns: {dns}"))?,
+        None => {
+            warn!(server = %reg.server.tunnel_ip, "the server gives no DNS address; using its tunnel address");
+            let ip = &reg.server.tunnel_ip;
+            ip.parse().with_context(|| format!("bad tunnel_ip: {ip}"))?
+        }
+    };
+
     let obfuscation_key = match &reg.obfuscation_key {
         Some(k) => Some(
             k.parse()
@@ -338,7 +357,8 @@ pub fn resolve_registration(
         address6: None,
         listen_port: None,
         mtu,
-        dns: reg.dns.as_ref().and_then(|s| s.parse().ok()),
+        dns: Some(dns),
+        keep_system_dns: false,
         obfuscation_key,
         pq_private_seed: None,
         decoy_backend: None,
@@ -451,6 +471,8 @@ where
         .await
         .context("bringing up tun interface")?;
     info!(iface = IFNAME, addr = %iface.address, mtu = iface.mtu(), "interface up");
+    // Only one process can have the interface, so all that is left is from a crashed client.
+    host::recover(&nl).await?;
 
     let mut state = HostState::default();
     let result = configure_and_run(
@@ -504,6 +526,14 @@ where
         );
     }
 
+    if plan.is_full_tunnel() && iface.dns.is_none() && !iface.keep_system_dns {
+        anyhow::bail!(
+            "a full tunnel needs a DNS server: the system resolver is usually on the local \
+             network, so the queries would go around the tunnel. Set `dns`, or permit this with \
+             `keep_system_dns` (`--keep-system-dns`)"
+        );
+    }
+
     let mut full_tunnel_endpoint: Option<SocketAddr> = None;
 
     // Full-tunnel: pin the server endpoint via the current default gateway BEFORE swinging
@@ -516,9 +546,16 @@ where
             .context("full-tunnel peer must have an endpoint")?;
         let (gw, dev_idx) = default_gw_for(nl, endpoint.ip()).await?;
         state.endpoint_pin = Some((endpoint.ip(), gw, dev_idx));
-        nl.add_host_route_via(endpoint.ip(), gw, dev_idx)
-            .await
-            .context("pinning server endpoint route")?;
+        match nl.add_host_route_via(endpoint.ip(), gw, dev_idx).await {
+            Ok(()) => {}
+            // Our own old routes are gone, so this one is from the user. It is as specific as
+            // ours, so it also keeps the server out of the tunnel. Do not remove it later.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                state.endpoint_pin = None;
+                info!(server = %endpoint.ip(), "the host already has a route to the server");
+            }
+            Err(e) => return Err(e).context("pinning server endpoint route"),
+        }
         // Block IPv6 before IPv4 moves, so that an application never sees a tunnel on IPv4 and
         // the original route on IPv6.
         if plan.block_v6 {
@@ -573,6 +610,15 @@ where
     }
 
     if let Some(d) = iface.dns {
+        // If the local network has the same addresses, its route is more specific than the
+        // tunnel's, and the queries would stay there. A host route is more specific than both.
+        if plan.is_full_tunnel() {
+            let host = IpNet::from(d);
+            nl.add_route_dev(host, tun_idx)
+                .await
+                .with_context(|| format!("routing the DNS server {d} into the tunnel"))?;
+            state.tunnel_routes.push(host);
+        }
         state.dns = Some(dns::set_dns(IFNAME, &[d]).context("setting tunnel DNS")?);
         info!(dns = %d, backend = ?dns::detect_backend(), "tunnel DNS installed");
     }
@@ -1134,6 +1180,29 @@ mod tests {
     }
 
     #[test]
+    fn a_registration_always_gives_a_resolver_inside_the_tunnel() {
+        let resolve = |dns: Option<&str>| {
+            let reg = RegisterDeviceResponse {
+                assigned_ip: "10.8.0.5/24".into(),
+                server: ServerConnection {
+                    public_key: keys::public_from_secret(&keys::generate_secret()),
+                    endpoint: "203.0.113.7:51820".into(),
+                    tunnel_ip: "10.8.0.1".into(),
+                },
+                dns: dns.map(str::to_string),
+                obfuscation_key: None,
+                transport: None,
+                daita: false,
+            };
+            resolve_registration(keys::generate_secret(), &reg, None, None)
+                .map(|(iface, _)| iface.dns.unwrap().to_string())
+        };
+        assert_eq!(resolve(Some("10.8.0.53")).unwrap(), "10.8.0.53");
+        assert_eq!(resolve(None).unwrap(), "10.8.0.1");
+        assert!(resolve(Some("resolver.example")).is_err());
+    }
+
+    #[test]
     fn kill_switch_permits_the_server_with_the_protocol_of_its_transport() {
         let server: SocketAddr = "203.0.113.7:443".parse().unwrap();
         let cp: SocketAddr = "198.51.100.1:8080".parse().unwrap();
@@ -1183,6 +1252,7 @@ mod tests {
             city: None,
             key_file: "device.key".into(),
             mtu: None,
+            keep_system_dns: false,
             exclude: Vec::new(),
             measure_delay: true,
             rekey_interval: Some(Duration::from_secs(60)),

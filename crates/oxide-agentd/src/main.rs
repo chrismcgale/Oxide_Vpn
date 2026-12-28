@@ -36,6 +36,9 @@ struct Cli {
     /// Where the device key is cached.
     #[arg(long, default_value = "/etc/oxide/device.key")]
     key_file: PathBuf,
+    /// Do not change the DNS configuration. The DNS queries can then go around the tunnel.
+    #[arg(long)]
+    keep_system_dns: bool,
 }
 
 /// Metadata about the current connection, known at connect time.
@@ -94,7 +97,7 @@ async fn main() -> Result<()> {
     info!(socket = %cli.socket.display(), "agent listening");
 
     let state: State = Arc::new(Mutex::new(Agent::default()));
-    let key_file = Arc::new(cli.key_file);
+    let cli = Arc::new(cli);
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -106,16 +109,16 @@ async fn main() -> Result<()> {
             _ = &mut shutdown => return disconnect(&state).await,
         };
         let state = state.clone();
-        let key_file = key_file.clone();
+        let cli = cli.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, state, key_file).await {
+            if let Err(e) = handle_conn(stream, state, cli).await {
                 warn!(error = %e, "connection ended");
             }
         });
     }
 }
 
-async fn handle_conn(stream: UnixStream, state: State, key_file: Arc<PathBuf>) -> Result<()> {
+async fn handle_conn(stream: UnixStream, state: State, cli: Arc<Cli>) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
@@ -123,7 +126,7 @@ async fn handle_conn(stream: UnixStream, state: State, key_file: Arc<PathBuf>) -
             continue;
         }
         let resp = match serde_json::from_str::<AgentRequest>(&line) {
-            Ok(req) => dispatch(req, &state, &key_file).await,
+            Ok(req) => dispatch(req, &state, &cli).await,
             Err(e) => AgentResponse::Error {
                 message: format!("bad request: {e}"),
             },
@@ -133,7 +136,7 @@ async fn handle_conn(stream: UnixStream, state: State, key_file: Arc<PathBuf>) -
     Ok(())
 }
 
-async fn dispatch(req: AgentRequest, state: &State, key_file: &Arc<PathBuf>) -> AgentResponse {
+async fn dispatch(req: AgentRequest, state: &State, cli: &Cli) -> AgentResponse {
     match req {
         AgentRequest::Status => AgentResponse::Status(status(state).await),
         AgentRequest::Disconnect => match disconnect(state).await {
@@ -165,8 +168,9 @@ async fn dispatch(req: AgentRequest, state: &State, key_file: &Arc<PathBuf>) -> 
                 entry: None,
                 country,
                 city: None,
-                key_file: (**key_file).clone(),
+                key_file: cli.key_file.clone(),
                 mtu: None,
+                keep_system_dns: cli.keep_system_dns,
                 exclude: Vec::new(),
                 measure_delay: true,
                 rekey_interval: None,
@@ -387,6 +391,7 @@ mod tests {
             city: None,
             key_file: PathBuf::new(),
             mtu: None,
+            keep_system_dns: false,
             exclude: Vec::new(),
             measure_delay: true,
             rekey_interval: None,

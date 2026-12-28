@@ -113,6 +113,11 @@ impl Netlink {
     /// Idempotent teardown; a no-op stub for now (matches the Linux signature: no `Result`).
     pub async fn unblock_v6_default(&self) {}
 
+    /// This backend adds no routes, so there are none to remove.
+    pub async fn remove_own_routes(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Idempotent teardown; a no-op stub for now (matches the Linux signature: no `Result`).
     pub async fn clear_default_via_dev(&self, _index: u32, _v6: bool) {}
 }
