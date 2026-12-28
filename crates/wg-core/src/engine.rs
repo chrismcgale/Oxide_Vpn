@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use boringtun::noise::{Tunn, TunnResult};
+use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::StaticSecret;
 use ipnet::IpNet;
 use tokio::time::interval;
@@ -65,27 +65,15 @@ fn private_static(key: &SecretKey) -> StaticSecret {
     StaticSecret::from(*key.as_bytes())
 }
 
-/// WireGuard message-type tag for a transport (data) message. The type is a little-endian
-/// `u32` in bytes `[0..4)`, so type 4 is `[4, 0, 0, 0]`.
-const MSG_TYPE_DATA: u8 = 4;
+/// Bytes that WireGuard adds to a packet.
+const WG_OVERHEAD: usize = 32;
 
-/// The receiver index carried by a WireGuard **data** message: the index *we* assigned to
-/// the sending peer's session, at bytes `[4..8)` little-endian. Returns `None` for any
-/// non-data message (handshake init/response/cookie carry no index we assigned) or a
-/// datagram too short to hold the field. Handshakes must fall back to the peer scan.
-fn parse_recv_index(datagram: &[u8]) -> Option<u32> {
-    // A data message is type 4 with the upper three type bytes zero, and is at least
-    // 16 bytes (4 type + 4 receiver index + 8 counter) before any payload.
-    if datagram.len() < 8 || datagram[0] != MSG_TYPE_DATA || datagram[1..4] != [0, 0, 0] {
-        return None;
-    }
-    Some(u32::from_le_bytes([
-        datagram[4],
-        datagram[5],
-        datagram[6],
-        datagram[7],
-    ]))
-}
+/// The largest tunnel MTU whose encrypted packet fits in the receive buffer.
+pub const MAX_MTU: usize = MAX_PKT - WG_OVERHEAD;
+
+/// Handshake messages each second before cookies are necessary, for an engine that is not a
+/// server.
+const DEFAULT_HANDSHAKE_LIMIT: u64 = 100;
 
 impl PeerParams {
     /// Build engine peer parameters from a parsed config peer.
@@ -104,21 +92,7 @@ struct Shared<T: TunQueue> {
     transport: Transport,
     tun: T,
     table: RwLock<PeerTable>,
-    /// Source-address -> peer id cache, learned as datagrams arrive. Lets the inbound
-    /// path route directly instead of trying every peer. Handshake messages (which don't
-    /// carry our receiver index) and roamed sources fall back to this / the full scan.
-    addr_to_peer: Mutex<HashMap<SocketAddr, PeerId>>,
-    /// Our-receiver-index -> peer id cache. A WireGuard *data* message (type 4) carries,
-    /// at bytes `[4..8)` LE, the receiver index *we* assigned to that peer's session, so
-    /// we can route directly to the right peer without scanning — and, unlike the source
-    /// address, this survives the peer roaming to a new address. Learned on the first data
-    /// packet of a session (which pays the fallback scan) and reused for the rest. Stale
-    /// entries from a superseded session are never hit again: a rekey assigns a fresh
-    /// index that new packets carry, so old indices simply age out (pruned on peer removal).
-    recv_index_to_peer: Mutex<HashMap<u32, PeerId>>,
-    /// Count of per-candidate `decapsulate` attempts in the inbound demux. Lets tests
-    /// prove that index/addr routing resolves a datagram without scanning every peer, and is
-    /// surfaced as a metric (demux efficiency: probes per inbound packet).
+    /// Number of `decapsulate` calls on a peer. A metric: at most one for each datagram.
     decap_probes: AtomicU64,
     /// DAITA cell counters (runtime observability that the defense is actually running).
     /// `daita_tx_real`/`daita_tx_cover` are the real vs. cover cells this engine *emitted*;
@@ -158,6 +132,9 @@ struct Decapsulated {
     /// The inner packet, if the datagram carried one with a permitted source.
     to_tun: Option<Vec<u8>>,
 }
+
+/// Length of a WireGuard cookie reply.
+const COOKIE_REPLY_LEN: usize = 64;
 
 /// How long the old session stays usable after a PSK rotation. The far end rotates on its next
 /// control-plane poll (15 s by default), and WireGuard retries a handshake every 5 s. WireGuard
@@ -231,7 +208,7 @@ impl<T: TunQueue> Clone for EngineHandle<T> {
 }
 
 impl<T: TunQueue> Engine<T> {
-    /// Build an engine from key material and an initial peer set (no DoS rate limiting).
+    /// Build an engine from key material and an initial peer set.
     /// `transport` is plain UDP or the obfuscated ("stealth") transport.
     pub fn build(
         private_key: &SecretKey,
@@ -240,15 +217,15 @@ impl<T: TunQueue> Engine<T> {
         tun: T,
     ) -> Self {
         Self::from_table(
-            PeerTable::new(private_static(private_key)),
+            PeerTable::new(private_static(private_key), DEFAULT_HANDSHAKE_LIMIT),
             peers,
             transport,
             tun,
         )
     }
 
-    /// Build a server engine with a shared handshake rate limiter (DoS defense). `limit`
-    /// is handshake messages/second before cookie challenges engage.
+    /// Build a server engine. `handshake_limit` is the number of handshake messages each second,
+    /// from all sources, before a sender must prove its address with a cookie.
     pub fn build_server(
         private_key: &SecretKey,
         peers: Vec<PeerParams>,
@@ -256,7 +233,7 @@ impl<T: TunQueue> Engine<T> {
         tun: T,
         handshake_limit: u64,
     ) -> Self {
-        let table = PeerTable::new_rate_limited(private_static(private_key), handshake_limit);
+        let table = PeerTable::new(private_static(private_key), handshake_limit);
         Self::from_table(table, peers, transport, tun)
     }
 
@@ -274,8 +251,6 @@ impl<T: TunQueue> Engine<T> {
                 transport,
                 tun,
                 table: RwLock::new(table),
-                addr_to_peer: Mutex::new(HashMap::new()),
-                recv_index_to_peer: Mutex::new(HashMap::new()),
                 decap_probes: AtomicU64::new(0),
                 daita_tx_real: AtomicU64::new(0),
                 daita_tx_cover: AtomicU64::new(0),
@@ -316,20 +291,18 @@ impl<T: TunQueue> Engine<T> {
         let shared = self.shared;
         let mut aborts: Vec<tokio::task::AbortHandle> = Vec::new();
 
-        // If a handshake rate limiter is configured (server), tick its reset once a
-        // second per the WireGuard spec so the cookie challenge window advances.
-        if let Some(rl) = shared.table.read().unwrap().rate_limiter() {
-            aborts.push(
-                tokio::spawn(async move {
-                    let mut tick = interval(Duration::from_secs(1));
-                    loop {
-                        tick.tick().await;
-                        rl.reset_count();
-                    }
-                })
-                .abort_handle(),
-            );
-        }
+        // The handshake limit is for one second.
+        let limiter = shared.table.read().unwrap().rate_limiter();
+        aborts.push(
+            tokio::spawn(async move {
+                let mut tick = interval(Duration::from_secs(1));
+                loop {
+                    tick.tick().await;
+                    limiter.reset_count();
+                }
+            })
+            .abort_handle(),
+        );
 
         // Proactively initiate handshakes toward any peer we have an endpoint for
         // (i.e. the client dialing its server) so the tunnel comes up before user
@@ -508,7 +481,8 @@ impl<T: TunQueue> Engine<T> {
             };
 
             let (datagram, endpoint) = {
-                let mut out = [0u8; MAX_PKT];
+                // boringtun stops the program if this buffer is too small.
+                let mut out = [0u8; MAX_PKT + WG_OVERHEAD];
                 match peer.encapsulate(packet, &mut out) {
                     TunnResult::WriteToNetwork(d) => (Some(d.to_vec()), peer.endpoint()),
                     TunnResult::Done => (None, None),
@@ -561,66 +535,68 @@ impl<T: TunQueue> Engine<T> {
         }
     }
 
-    /// Decapsulate one datagram and act on the result. Resolves the owning peer in
-    /// O(1) when possible: a **data** message carries our receiver index, which maps
-    /// directly to a peer (and survives roaming); otherwise the source-address cache is
-    /// tried. Both miss on a handshake from a new endpoint / the first packet of a
-    /// session, which falls back to trying every peer. The first peer that decapsulates
-    /// without error owns the datagram.
+    /// Find the peer that owns a datagram and act on the result.
+    ///
+    /// The owner is in the datagram: the public key in an initiation, and our own session index
+    /// in the other messages. So the cost does not depend on the number of peers. Only a message
+    /// with a valid key changes the endpoint of its peer. boringtun reports success also for an
+    /// empty datagram and for a cookie, and those must not.
     async fn handle_incoming(shared: &Arc<Shared<T>>, datagram: Vec<u8>, src: SocketAddr) {
-        let recv_index = parse_recv_index(&datagram);
-        let candidates: Vec<(PeerId, Arc<Peer>)> = {
+        let limiter = shared.table.read().unwrap().rate_limiter();
+        let mut cookie = [0u8; COOKIE_REPLY_LEN];
+        // Checks the length, the type and the first MAC, and counts a handshake message once.
+        let packet = match limiter.verify_packet(Some(src.ip()), &datagram, &mut cookie) {
+            Ok(packet) => packet,
+            Err(TunnResult::WriteToNetwork(reply)) => {
+                Self::send_unshaped(shared, reply, src).await;
+                return;
+            }
+            Err(_) => return,
+        };
+        let owner = {
             let table = shared.table.read().unwrap();
-            // Prefer the receiver index (survives roaming), then the source-address
-            // cache, then a full scan. A resolved hit tries exactly one peer.
-            let by_index = recv_index
-                .and_then(|ix| shared.recv_index_to_peer.lock().unwrap().get(&ix).copied())
-                .and_then(|id| table.get(&id).map(|p| (id, p)));
-            let hit = by_index.or_else(|| {
-                shared
-                    .addr_to_peer
-                    .lock()
-                    .unwrap()
-                    .get(&src)
-                    .copied()
-                    .and_then(|id| table.get(&id).map(|p| (id, p)))
-            });
-            match hit {
-                Some(hit) => vec![hit],
-                None => table.snapshot(),
+            match &packet {
+                Packet::HandshakeInit(p) => table.by_initiation(p),
+                Packet::HandshakeResponse(p) => table.by_receiver_index(p.receiver_idx),
+                Packet::PacketCookieReply(p) => table.by_receiver_index(p.receiver_idx),
+                Packet::PacketData(p) => table.by_receiver_index(p.receiver_idx),
             }
         };
-
-        for (id, peer) in candidates {
-            shared.decap_probes.fetch_add(1, Ordering::Relaxed);
-            let Some(Decapsulated { to_network, to_tun }) =
-                Self::decapsulate(shared, id, &peer, &datagram, src)
-            else {
-                // Wrong peer (or a genuinely bad packet): try the next candidate.
-                continue;
-            };
-
-            // This peer owns the datagram. Learn/refresh its endpoint (roaming) and
-            // cache the source -> peer mapping.
-            if peer.set_endpoint(src) {
-                debug!(peer = %PublicKey(id).to_base64(), %src, "learned/updated peer endpoint");
-            }
-            shared.addr_to_peer.lock().unwrap().insert(src, id);
-            // Data messages carry our receiver index; cache it so the rest of the
-            // session routes directly (and keeps routing across a roam).
-            if let Some(ix) = recv_index {
-                shared.recv_index_to_peer.lock().unwrap().insert(ix, id);
-            }
-
-            for d in to_network {
-                let _ = Self::send_egress(shared, &peer, d, src).await;
-            }
-            if let Some(pkt) = to_tun {
-                if let Err(e) = shared.tun.send(&pkt).await {
-                    warn!(?e, "tun write failed");
-                }
-            }
+        let Some((id, peer)) = owner else {
+            trace!(%src, "no peer owns the datagram; dropping");
             return;
+        };
+        shared.decap_probes.fetch_add(1, Ordering::Relaxed);
+        let Some(Decapsulated { to_network, to_tun }) =
+            Self::decapsulate(shared, id, &peer, &packet, &datagram, src)
+        else {
+            return;
+        };
+        // A cookie comes from a person who knows the server's public key, which is not a secret.
+        if matches!(packet, Packet::PacketCookieReply(_)) {
+            return;
+        }
+        if peer.set_endpoint(src) {
+            debug!(peer = %PublicKey(id).to_base64(), %src, "learned/updated peer endpoint");
+        }
+        for d in to_network {
+            let _ = Self::send_egress(shared, &peer, d, src).await;
+        }
+        if let Some(pkt) = to_tun {
+            if let Err(e) = shared.tun.send(&pkt).await {
+                warn!(?e, "tun write failed");
+            }
+        }
+    }
+
+    /// Send one datagram that belongs to no peer, so it cannot go through the queue of one.
+    async fn send_unshaped(shared: &Shared<T>, datagram: &[u8], to: SocketAddr) {
+        let cell = match shared.daita.as_deref() {
+            Some(d) => oxide_daita::frame_real(datagram, d.cell_size),
+            None => Some(datagram.to_vec()),
+        };
+        if let Some(cell) = cell {
+            let _ = shared.transport.send_to(&cell, to).await;
         }
     }
 
@@ -630,6 +606,7 @@ impl<T: TunQueue> Engine<T> {
         shared: &Shared<T>,
         id: PeerId,
         peer: &Peer,
+        packet: &Packet<'_>,
         datagram: &[u8],
         src: SocketAddr,
     ) -> Option<Decapsulated> {
@@ -637,13 +614,15 @@ impl<T: TunQueue> Engine<T> {
         if first.is_some() {
             // An initiation does not show that the far end has the new PSK. A response or data
             // does.
-            if matches!(datagram.first(), Some(2 | 4)) {
+            if matches!(packet, Packet::HandshakeResponse(_) | Packet::PacketData(_)) {
                 peer.set_established();
             }
             return first;
         }
         // During a PSK rotation, the far end can still send data on the old session.
-        parse_recv_index(datagram)?;
+        if !matches!(packet, Packet::PacketData(_)) {
+            return None;
+        }
         let previous = peer.previous()?;
         Self::decapsulate_with(shared, id, &previous.tunn, datagram, src)
     }
@@ -675,7 +654,7 @@ impl<T: TunQueue> Engine<T> {
                 to_network.push(d.to_vec());
                 // Drain any further queued datagrams (handshake follow-ups).
                 loop {
-                    let mut b2 = [0u8; MAX_PKT];
+                    let mut b2 = [0u8; MAX_PKT + WG_OVERHEAD];
                     match tunn.decapsulate(None, &[], &mut b2) {
                         TunnResult::WriteToNetwork(d2) => to_network.push(d2.to_vec()),
                         _ => break,
@@ -734,11 +713,9 @@ impl<T: TunQueue> EngineHandle<T> {
         self.shared.table.write().unwrap().add(params);
     }
 
-    /// Remove a peer by public key and forget any cached endpoint mapping for it.
+    /// Remove a peer by public key.
     pub fn remove_peer(&self, public_key: &PublicKey) {
-        let id = public_key.0;
-        self.shared.table.write().unwrap().remove(&id);
-        self.prune_caches(id);
+        self.shared.table.write().unwrap().remove(&public_key.0);
     }
 
     /// Rotate a peer to the PSK in `params`, with no break in the traffic.
@@ -757,36 +734,14 @@ impl<T: TunQueue> EngineHandle<T> {
     }
 
     /// Replace a peer and drop its old session and keys immediately. No packet passes until a new
-    /// handshake completes. Demux caches for this peer are pruned, like `remove_peer`. For a new
-    /// PSK on a live tunnel, use [`EngineHandle::rotate_psk`].
+    /// handshake completes. For a new PSK on a live tunnel, use [`EngineHandle::rotate_psk`].
     pub fn replace_peer(&self, params: PeerParams) {
-        let id = params.public_key.0;
-        {
-            let mut table = self.shared.table.write().unwrap();
-            table.remove(&id);
-            table.add(params);
-        }
-        self.prune_caches(id);
+        let mut table = self.shared.table.write().unwrap();
+        table.remove(&params.public_key.0);
+        table.add(params);
     }
 
-    /// Drop any cached source-address / receiver-index mappings pointing at `id` (a removed or
-    /// replaced peer), so stale entries never route to a dead session.
-    fn prune_caches(&self, id: PeerId) {
-        self.shared
-            .addr_to_peer
-            .lock()
-            .unwrap()
-            .retain(|_, v| *v != id);
-        self.shared
-            .recv_index_to_peer
-            .lock()
-            .unwrap()
-            .retain(|_, v| *v != id);
-    }
-
-    /// Total per-candidate `decapsulate` attempts made by the inbound demux since the
-    /// engine started. Used by tests to assert that index/addr routing resolves a
-    /// datagram without scanning every peer.
+    /// Number of `decapsulate` calls on a peer since the engine started.
     #[cfg(any(test, feature = "test-util"))]
     pub fn decap_probes(&self) -> u64 {
         self.shared.decap_probes.load(Ordering::Relaxed)
@@ -858,33 +813,5 @@ impl<T: TunQueue> EngineHandle<T> {
                 self.shared.table.write().unwrap().add(p);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_recv_index;
-
-    #[test]
-    fn data_message_yields_le_receiver_index() {
-        // type 4 (data), receiver index 0x04030201 LE, then counter/payload bytes.
-        let dg = [4u8, 0, 0, 0, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 0];
-        assert_eq!(parse_recv_index(&dg), Some(0x0403_0201));
-    }
-
-    #[test]
-    fn handshake_and_cookie_messages_have_no_index() {
-        for ty in [1u8, 2, 3] {
-            let dg = [ty, 0, 0, 0, 9, 9, 9, 9];
-            assert_eq!(parse_recv_index(&dg), None, "type {ty} must not resolve");
-        }
-        // A stray high byte in the type word is not a data message either.
-        assert_eq!(parse_recv_index(&[4, 0, 0, 1, 1, 2, 3, 4]), None);
-    }
-
-    #[test]
-    fn short_datagram_is_rejected() {
-        assert_eq!(parse_recv_index(&[4, 0, 0, 0, 1, 2, 3]), None); // 7 bytes
-        assert_eq!(parse_recv_index(&[]), None);
     }
 }

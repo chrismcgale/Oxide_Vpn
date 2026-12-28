@@ -20,6 +20,9 @@ pub struct Peer {
     /// boringtun session state for this peer.
     pub tunn: Mutex<Tunn>,
 
+    /// The number of `tunn` in the peer table.
+    pub index: u32,
+
     /// Where to send this peer's encrypted datagrams. For a client, this is the
     /// configured server endpoint. For a server, it starts `None` and is learned
     /// (and updated, for roaming) from the source address of received datagrams.
@@ -51,12 +54,14 @@ pub struct Peer {
 impl Peer {
     pub fn new(
         tunn: Tunn,
+        index: u32,
         endpoint: Option<SocketAddr>,
         allowed_ips: Vec<IpNet>,
         public_key: PublicKey,
     ) -> Self {
         Self {
             tunn: Mutex::new(tunn),
+            index,
             endpoint: Mutex::new(endpoint),
             allowed_ips,
             public_key,
