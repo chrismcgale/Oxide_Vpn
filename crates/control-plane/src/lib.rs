@@ -560,7 +560,7 @@ async fn register_device_multihop(
     }
 
     // Look up the entry before registration: a bad entry id must not move the device.
-    // The entry's public host, on which it relays. Reuse its stored endpoint's host.
+    // The entry relays on the host of its own endpoint.
     let entry_endpoint = state
         .pool
         .scalar_opt_string(
@@ -569,7 +569,6 @@ async fn register_device_multihop(
         )
         .await?
         .ok_or_else(|| AppError::NotFound(format!("no such server: {}", req.entry_id)))?;
-    let entry_host = host_of(&entry_endpoint);
 
     // The tunnel terminates at the exit, so the device is a peer of the exit (and PQ,
     // if present, keys to the exit).
@@ -586,7 +585,7 @@ async fn register_device_multihop(
     let listen_port = ensure_relay(&state, &req.entry_id, &req.exit_id).await?;
 
     // Point the client at the entry relay instead of the exit directly.
-    resp.server.endpoint = format!("{entry_host}:{listen_port}");
+    resp.server.endpoint = with_port(&entry_endpoint, listen_port);
     Ok(Json(resp))
 }
 
@@ -920,12 +919,14 @@ async fn ensure_relay(state: &AppState, entry_id: &str, exit_id: &str) -> ApiRes
     ))
 }
 
-/// Split `host:port` (or `[v6]:port`) into just the host part.
-fn host_of(endpoint: &str) -> String {
-    match endpoint.rsplit_once(':') {
-        Some((host, _port)) => host.trim_matches(['[', ']']).to_string(),
-        None => endpoint.to_string(),
-    }
+/// The same host as `endpoint`, with a different port. An IPv6 host keeps its brackets.
+fn with_port(endpoint: &str, port: u16) -> String {
+    let host = match endpoint.rsplit_once(':') {
+        // The colon is inside the brackets if there is no port.
+        Some((host, last)) if !last.ends_with(']') => host,
+        _ => endpoint,
+    };
+    format!("{host}:{port}")
 }
 
 /// Require the correct server auth token for `server_id` — the current token, or the
@@ -1379,18 +1380,22 @@ pub async fn add_server(pool: &Db, s: NewServer<'_>) -> anyhow::Result<String> {
 }
 
 #[cfg(test)]
-mod host_of_tests {
-    use super::host_of;
+mod with_port_tests {
+    use super::with_port;
 
     #[test]
-    fn extracts_host_from_v4_and_bracketed_v6_endpoints() {
-        // IPv4 host:port.
-        assert_eq!(host_of("203.0.113.7:51820"), "203.0.113.7");
-        // Bracketed IPv6 host:port — the brackets are trimmed and the inner colons kept.
-        assert_eq!(host_of("[2001:db8::1]:51820"), "2001:db8::1");
-        assert_eq!(host_of("[fe80::1]:80"), "fe80::1");
-        // A bare hostname without a port passes through unchanged.
-        assert_eq!(host_of("relay.example"), "relay.example");
+    fn replaces_the_port_and_keeps_the_brackets() {
+        for (endpoint, expected) in [
+            ("203.0.113.7:51820", "203.0.113.7:7"),
+            ("[2001:db8::1]:51820", "[2001:db8::1]:7"),
+            ("[fe80::1]:80", "[fe80::1]:7"),
+            ("relay.example:51820", "relay.example:7"),
+            // No port in the stored endpoint.
+            ("relay.example", "relay.example:7"),
+            ("[2001:db8::1]", "[2001:db8::1]:7"),
+        ] {
+            assert_eq!(with_port(endpoint, 7), expected);
+        }
     }
 }
 
