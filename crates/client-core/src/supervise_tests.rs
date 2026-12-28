@@ -125,13 +125,20 @@ const SERVER_B: &str = "203.0.113.2:51820";
 /// A control plane with servers `a` and `b`, and a request for an automatic server.
 /// Returns the request, the control-plane address and the tokens of `a` and `b`.
 async fn control_plane(dir: &TestDir) -> (ConnectRequest, SocketAddr, [String; 2]) {
+    control_plane_with(dir, [SERVER_A, SERVER_B]).await
+}
+
+async fn control_plane_with(
+    dir: &TestDir,
+    endpoints: [&str; 2],
+) -> (ConnectRequest, SocketAddr, [String; 2]) {
     let pool = db::connect(&dir.0.join("cp.db").to_string_lossy())
         .await
         .unwrap();
     let mut tokens = Vec::new();
     for (id, endpoint, cidr) in [
-        ("a", SERVER_A, "10.1.0.0/24"),
-        ("b", SERVER_B, "10.2.0.0/24"),
+        ("a", endpoints[0], "10.1.0.0/24"),
+        ("b", endpoints[1], "10.2.0.0/24"),
     ] {
         let public_key = keys::public_from_secret(&keys::generate_secret()).to_base64();
         let server = NewServer {
@@ -171,6 +178,7 @@ fn request(control_plane: String, account: String, dir: &TestDir) -> ConnectRequ
         key_file: dir.0.join("device.key"),
         mtu: None,
         exclude: Vec::new(),
+        measure_delay: false, // no packets to SERVER_A or SERVER_B
         rekey_interval: None,
     }
 }
@@ -291,4 +299,22 @@ async fn a_silent_control_plane_does_not_hold_the_supervisor() {
     result.unwrap();
     assert!(stopped_at.elapsed() < Duration::from_secs(1));
     assert!(host.servers().is_empty());
+}
+
+#[tokio::test]
+async fn delay_breaks_a_tie_between_servers_with_equal_load() {
+    let dir = TestDir::new("tie");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let near = listener.local_addr().unwrap().to_string();
+    // The probe to the first server fails: its endpoint has no port.
+    let (mut req, _, _) = control_plane_with(&dir, ["127.0.0.1", &near]).await;
+    req.measure_delay = true;
+    let resolved = resolve_connection(&req).await.unwrap();
+    assert_eq!(resolved.server_id.as_deref(), Some("b"));
+
+    // Without a measurement the choice is the first id.
+    let dir = TestDir::new("tie-first");
+    let (req, _, _) = control_plane(&dir).await;
+    let resolved = resolve_connection(&req).await.unwrap();
+    assert_eq!(resolved.server_id.as_deref(), Some("a"));
 }

@@ -22,7 +22,7 @@ use base64::Engine as _;
 use ipnet::IpNet;
 use tracing::{debug, info, warn};
 
-use oxide_common::api::RegisterDeviceResponse;
+use oxide_common::api::{RegisterDeviceResponse, ServerInfo};
 use oxide_common::killswitch::PermittedEndpoint;
 use oxide_common::{keys, secret_file, InterfaceConfig, PublicKey, SecretKey, TransportKind};
 use oxide_control_client::ControlClient;
@@ -63,6 +63,9 @@ pub struct ConnectRequest {
     /// Server ids to avoid when auto-selecting (used on reconnect to skip a just-failed
     /// server). Ignored when an explicit `server`/`exit` is set.
     pub exclude: Vec<String>,
+    /// Break a tie between servers with equal load by a TCP probe to each. The kill switch blocks
+    /// these probes, so [`run_supervised`] turns this off when the switch is on.
+    pub measure_delay: bool,
     /// If set (and the connection is post-quantum + single-hop), rotate the PQ-derived PSK on
     /// this interval — re-encapsulate to the server's PQ key, re-register
     /// the fresh ciphertext, and swap the peer's PSK in place (no reconnect). `None` = off.
@@ -138,21 +141,19 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
                 .into_iter()
                 .find(|s| &s.id == id)
                 .with_context(|| format!("no such server: {id}"))?,
-            None if req.exclude.is_empty() => cc
-                .best_server(&account, req.country.as_deref(), req.city.as_deref())
-                .await
-                .context("selecting best server")?,
-            // On reconnect we avoid the just-failed server(s): pick client-side from the list.
+            // The control plane does not know the delay to a server, so choose here.
             None => {
                 let servers = cc.list_servers(&account).await.context("listing servers")?;
-                reconnect::select_best(
+                let tied = reconnect::least_loaded(
                     &servers,
                     req.country.as_deref(),
                     req.city.as_deref(),
                     &req.exclude,
-                )
-                .cloned()
-                .context("no healthy server available (all excluded / down)")?
+                );
+                nearest_server(&tied, req.measure_delay)
+                    .await
+                    .cloned()
+                    .context("no healthy server available (all excluded / down)")?
             }
         };
         info!(server = %chosen.id, endpoint = %chosen.endpoint, "selected server");
@@ -184,6 +185,17 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
         exit_id,
         pq_public_key,
     })
+}
+
+/// The nearest of servers with equal load. The first one, if there is no measurement.
+async fn nearest_server<'a>(tied: &[&'a ServerInfo], measure: bool) -> Option<&'a ServerInfo> {
+    if measure && tied.len() > 1 {
+        let endpoints: Vec<&str> = tied.iter().map(|s| s.endpoint.as_str()).collect();
+        if let Some(i) = latency::nearest(&endpoints, latency::CHOICE_TIMEOUT).await {
+            return Some(tied[i]);
+        }
+    }
+    tied.first().copied()
 }
 
 /// A mesh-join request (the private overlay of the account's own devices).
@@ -824,6 +836,7 @@ where
     Ready: Fn(EngineHandle<TunDevice>) + Clone,
     Event: Fn(ConnEvent),
 {
+    req.measure_delay &= !kill_switch;
     let mut attempt: u32 = 0;
     // Servers that recently failed, with when — avoided until the cooldown lapses.
     let mut failed: Vec<(String, std::time::Instant)> = Vec::new();
@@ -1171,6 +1184,7 @@ mod tests {
             key_file: "device.key".into(),
             mtu: None,
             exclude: Vec::new(),
+            measure_delay: true,
             rekey_interval: Some(Duration::from_secs(60)),
         };
         let pq_b64 = B64.encode([7u8; 32]);

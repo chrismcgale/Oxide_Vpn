@@ -201,6 +201,7 @@ async fn main() -> Result<()> {
                 key_file,
                 mtu,
                 exclude: Vec::new(),
+                measure_delay: true,
                 rekey_interval: rekey_secs.map(std::time::Duration::from_secs),
             };
             // Always-on: keep the tunnel up across server death / network changes until the

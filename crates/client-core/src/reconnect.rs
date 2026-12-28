@@ -116,22 +116,37 @@ pub fn backoff(attempt: u32, p: &ReconnectPolicy) -> Duration {
     Duration::from_secs(secs.clamp(p.backoff_min.as_secs(), p.backoff_max.as_secs()))
 }
 
-/// Client-side least-loaded server pick, used on reconnect to avoid a just-failed server
-/// (mirrors the control plane's server-side selection). Filters to healthy, location-matching,
-/// non-excluded servers and returns the one with the fewest live peers.
+/// The servers with the lowest load among the healthy ones that match the location and are not
+/// excluded. More than one server means a tie, which the caller breaks by delay.
+pub fn least_loaded<'a>(
+    servers: &'a [ServerInfo],
+    country: Option<&str>,
+    city: Option<&str>,
+    exclude: &[String],
+) -> Vec<&'a ServerInfo> {
+    let mut candidates: Vec<&ServerInfo> = servers
+        .iter()
+        .filter(|s| s.healthy)
+        .filter(|s| !exclude.iter().any(|e| e == &s.id))
+        .filter(|s| country.is_none_or(|c| loc_eq(&s.country, c)))
+        .filter(|s| city.is_none_or(|c| loc_eq(&s.city, c)))
+        .collect();
+    if let Some(best) = candidates.iter().copied().min_by(|a, b| a.cmp_load(b)) {
+        candidates.retain(|s| s.cmp_load(best).is_eq());
+    }
+    candidates
+}
+
+/// The first server of [`least_loaded`].
 pub fn select_best<'a>(
     servers: &'a [ServerInfo],
     country: Option<&str>,
     city: Option<&str>,
     exclude: &[String],
 ) -> Option<&'a ServerInfo> {
-    servers
-        .iter()
-        .filter(|s| s.healthy)
-        .filter(|s| !exclude.iter().any(|e| e == &s.id))
-        .filter(|s| country.is_none_or(|c| loc_eq(&s.country, c)))
-        .filter(|s| city.is_none_or(|c| loc_eq(&s.city, c)))
-        .min_by_key(|s| s.active_peers)
+    least_loaded(servers, country, city, exclude)
+        .first()
+        .copied()
 }
 
 fn loc_eq(field: &Option<String>, want: &str) -> bool {
@@ -268,5 +283,23 @@ mod tests {
         );
         // Everything excluded/unhealthy => None.
         assert!(select_best(&servers, Some("US"), None, &["a".into(), "b".into()]).is_none());
+    }
+
+    #[test]
+    fn least_loaded_returns_the_whole_tie_and_uses_the_capacity() {
+        let mut servers = vec![
+            server("a", 10, true, None),
+            server("b", 10, true, None),
+            server("c", 11, true, None),
+            server("d", 40, true, None),
+        ];
+        let ids = |s: &[ServerInfo]| -> Vec<String> {
+            let tied = least_loaded(s, None, None, &[]);
+            tied.iter().map(|s| s.id.clone()).collect()
+        };
+        assert_eq!(ids(&servers), ["a", "b"]);
+        // 40 of 1000 is less than 10 of 100. The control plane uses the same order.
+        servers[3].capacity = 1000;
+        assert_eq!(ids(&servers), ["d"]);
     }
 }

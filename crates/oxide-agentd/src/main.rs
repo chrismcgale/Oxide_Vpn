@@ -168,6 +168,7 @@ async fn dispatch(req: AgentRequest, state: &State, key_file: &Arc<PathBuf>) -> 
                 key_file: (**key_file).clone(),
                 mtu: None,
                 exclude: Vec::new(),
+                measure_delay: true,
                 rekey_interval: None,
             };
             match connect(state, req, kill_switch).await {
@@ -387,6 +388,7 @@ mod tests {
             key_file: PathBuf::new(),
             mtu: None,
             exclude: Vec::new(),
+            measure_delay: true,
             rekey_interval: None,
         };
         let addrs = ["198.51.100.1:443".parse().unwrap()];
