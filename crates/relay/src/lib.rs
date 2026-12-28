@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,11 +54,15 @@ impl Relay {
     /// Bind the listen socket. Use `local_addr` afterward to learn the port when binding
     /// to `:0`.
     pub async fn bind(listen_addr: impl ToSocketAddrs, exit: SocketAddr) -> io::Result<Self> {
-        let listen = UdpSocket::bind(listen_addr).await?;
-        Ok(Relay {
+        Ok(Self::new(UdpSocket::bind(listen_addr).await?, exit))
+    }
+
+    /// Relay on a socket that is already bound, for example a dual-stack one.
+    pub fn new(listen: UdpSocket, exit: SocketAddr) -> Self {
+        Relay {
             listen: Arc::new(listen),
             exit,
-        })
+        }
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -101,7 +105,12 @@ impl Relay {
         client: SocketAddr,
         map: &mut HashMap<SocketAddr, Flow>,
     ) -> Option<Arc<UdpSocket>> {
-        let upstream = match UdpSocket::bind("0.0.0.0:0").await {
+        // The clients and the exit can use different address families.
+        let any: IpAddr = match self.exit {
+            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let upstream = match UdpSocket::bind((any, 0)).await {
             Ok(s) => s,
             Err(e) => {
                 warn!(?e, "relay: upstream bind failed");

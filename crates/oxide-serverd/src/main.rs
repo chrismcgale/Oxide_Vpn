@@ -610,7 +610,10 @@ async fn spawn_relay(listen_port: u16, exit_endpoint: String) {
             return;
         }
     };
-    match Relay::bind(("0.0.0.0", listen_port), exit).await {
+    // Dual-stack, like the tunnel port: a client can come over IPv4 or IPv6.
+    let listen =
+        oxide_net_linux::bind_dual_stack(listen_port).and_then(tokio::net::UdpSocket::from_std);
+    match listen.map(|socket| Relay::new(socket, exit)) {
         Ok(relay) => {
             info!(listen_port, exit = %exit, "relay started (multihop entry)");
             tokio::spawn(async move {

@@ -35,8 +35,21 @@ fn temp_db_path() -> String {
 
 #[tokio::test]
 async fn multihop_client_relay_exit_carries_a_packet() {
+    multihop_carries_a_packet("127.0.0.1", "127.0.0.1").await;
+}
+
+#[tokio::test]
+async fn multihop_works_with_an_ipv6_entry_and_exit() {
+    multihop_carries_a_packet("[::1]", "[::1]").await;
+    multihop_carries_a_packet("[::1]", "127.0.0.1").await;
+    multihop_carries_a_packet("127.0.0.1", "[::1]").await;
+}
+
+async fn multihop_carries_a_packet(entry_host: &str, exit_host: &str) {
     // Exit engine's UDP socket first, so we can advertise its address as the exit endpoint.
-    let exit_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let exit_udp = tokio::net::UdpSocket::bind(format!("{exit_host}:0"))
+        .await
+        .unwrap();
     let exit_addr = exit_udp.local_addr().unwrap();
 
     // --- control plane: register exit + entry servers ---
@@ -70,7 +83,7 @@ async fn multihop_client_relay_exit_carries_a_packet() {
         NewServer {
             id: "entry",
             public_key: &public_from_secret(&generate_secret()).to_base64(),
-            endpoint: "127.0.0.1:1",
+            endpoint: &format!("{entry_host}:1"),
             cidr: "10.9.0.0/24".parse().unwrap(),
             country: Some("DE"),
             city: None,
@@ -110,7 +123,11 @@ async fn multihop_client_relay_exit_carries_a_packet() {
 
     // The connection is exit-keyed but points at the entry's relay.
     assert_eq!(reg.server.public_key, exit_pub);
-    let relay_endpoint: SocketAddr = reg.server.endpoint.parse().unwrap();
+    let mut relay_endpoint: SocketAddr = reg.server.endpoint.parse().unwrap();
+    assert_eq!(
+        relay_endpoint.ip().to_string(),
+        entry_host.trim_matches(['[', ']'])
+    );
     let assigned: IpNet = reg.assigned_ip.parse().unwrap();
     let IpAddr::V4(assigned_v4) = assigned.addr() else {
         panic!("v4")
@@ -147,14 +164,18 @@ async fn multihop_client_relay_exit_carries_a_packet() {
             .collect(),
     );
 
-    // --- entry relay: listen on the assigned relay port, forward to the exit ---
-    let relay = Relay::bind(("127.0.0.1", relay_endpoint.port()), exit_addr)
+    // --- entry relay: forward to the exit. The control plane gives the same port in each test,
+    // so use a free one ---
+    let relay = Relay::bind(format!("{entry_host}:0"), exit_addr)
         .await
         .unwrap();
+    relay_endpoint.set_port(relay.local_addr().unwrap().port());
     tokio::spawn(relay.run());
 
     // --- client engine: exit-keyed session, sent to the relay endpoint ---
-    let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_udp = tokio::net::UdpSocket::bind(format!("{entry_host}:0"))
+        .await
+        .unwrap();
     let (client_tun, client_inject, _client_capture) = MockTun::pair();
     let client_engine = Engine::build(
         &client_priv,
