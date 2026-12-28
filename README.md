@@ -1,6 +1,6 @@
 # Oxide VPN
 
-[![CI](https://github.com/chrismcgale/Oxide_Vpn/actions/workflows/ci.yml/badge.svg?branch=rearchitect-wireguard)](https://github.com/chrismcgale/Oxide_Vpn/actions/workflows/ci.yml)
+[![CI](https://github.com/chrismcgale/Oxide_Vpn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/chrismcgale/Oxide_Vpn/actions/workflows/ci.yml)
 
 Oxide is a VPN platform in Rust. It has a WireGuard data plane, a control plane, and
 privacy features above the tunnel. The data plane uses
