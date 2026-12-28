@@ -26,6 +26,24 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  live-client:
+    name: live client host state (root)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install networking tools
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2
+      - name: Routes, kill switch and teardown in a private network namespace
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
+        run: cargo test -p oxide-client-core --test live -- --ignored --test-threads=1
+      - name: Reconnect through the agent in a private network namespace
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
+        run: cargo test -p oxide-agentd --test live -- --ignored
+
   audit:
     name: cargo-deny (advisories)
     runs-on: ubuntu-latest
@@ -51,12 +69,13 @@ jobs:
           - netns-ipv6-test
           - netns-rekey-test
           - netns-interop-test
+          - netns-leak-test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install networking tools
-        run: sudo apt-get update && sudo apt-get install -y nftables iproute2 iputils-ping curl wireguard-tools
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2 iputils-ping curl wireguard-tools tcpdump
       - name: Build daemons + control plane
         run: cargo build -p oxide-serverd -p oxide-client -p oxide-control-plane
       - name: Run ${{ matrix.script }} as root

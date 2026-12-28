@@ -1,9 +1,9 @@
 //! Anonymous account numbers (Mullvad-style).
 //!
 //! An account is identified solely by a random 16-digit number — no email, no
-//! password, no PII. The number *is* the credential: clients send it as a bearer
-//! token. This keeps the control plane's stored identity minimal (nothing to leak
-//! beyond "this random number exists").
+//! password, no name. The number *is* the credential: clients send it as a bearer
+//! token. The control plane also stores the devices of each account, so an account is a
+//! pseudonym that connects them. The operator can see the source address of each request.
 
 use rand_core::{OsRng, RngCore};
 

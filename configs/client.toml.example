@@ -17,7 +17,7 @@ dns = "10.8.0.1"
 # Stealth mode (censorship resistance): must match the server's obfuscation_key.
 # obfuscation_key = "BASE64_32_BYTE_KEY"
 # Wire transport — must match the server's choice:
-#   "plain" (default) · "obfs" · "quic" (preferred) · "mimic" (TCP fallback).
+#   "plain" (default) · "obfs" · "quic" · "mimic" (TCP fallback).
 # (Back-compat: obfuscation_key with no transport = "obfs".)
 # transport = "quic"
 # DAITA traffic-analysis defense (constant-rate cells + cover). Requires a stealth

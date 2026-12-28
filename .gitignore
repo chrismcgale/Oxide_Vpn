@@ -1,4 +1,5 @@
 /target
+__pycache__/
 # Local runtime configs containing real keys — never commit.
 *.local.toml
 /run/

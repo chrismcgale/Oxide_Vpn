@@ -1,13 +1,15 @@
-//! Verifiable build identity: a release-key-**signed manifest** binding a running server to
-//! the exact binary it is running.
+//! Build identity: a **signed manifest** that connects a release key to a binary, and a
+//! hash-chained log of manifests.
 //!
-//! Enforced no-logs ([`oxide_seccomp`]) proves the server *can't* write to disk; this proves
-//! *which build* is doing that. The operator signs a [`BuildManifest`] (the binary's SHA-256,
-//! its git commit, version, build time) with an offline **release key**; the server publishes
-//! the [`SignedManifest`]; a client that pins the release public key verifies the signature at
-//! connect and can refuse an unknown or tampered build. Combined with reproducible builds
-//! (rebuild the pinned git commit → identical SHA-256) this turns "trust our no-logs claim"
-//! into "verify the binary is the audited one."
+//! The operator signs a [`BuildManifest`] (the binary's SHA-256, its git commit, version, build
+//! time) with a release key. A person who has the public key can check the signature with
+//! [`verify_manifest`], and can check a [`TransparencyLog`] with [`verify_log`].
+//!
+//! **This is a library and a command, not remote attestation.** `oxide-serverd manifest` signs a
+//! manifest of its own binary. No client and no control-plane code requests or checks one, and
+//! nothing outside this crate uses the log. A server can also show the manifest of a binary that
+//! it does not run: there is no hardware root of trust. A third party can compare a hash with the
+//! source only if the build is reproducible, and no test checks that.
 //!
 //! Signatures are Ed25519 over a fixed **canonical** encoding of the manifest (not the JSON,
 //! so formatting can't change what was signed). The binary hash is computed at runtime from

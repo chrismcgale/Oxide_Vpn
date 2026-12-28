@@ -95,6 +95,13 @@ impl Netlink {
         Err(unsupported("set IPv6 default route"))
     }
 
+    pub async fn block_v6_default(&self) -> io::Result<()> {
+        Err(unsupported("block the IPv6 default route"))
+    }
+
+    /// Idempotent teardown; a no-op stub for now (matches the Linux signature: no `Result`).
+    pub async fn unblock_v6_default(&self) {}
+
     /// Idempotent teardown; a no-op stub for now (matches the Linux signature: no `Result`).
     pub async fn clear_default_via_dev(&self, _index: u32, _v6: bool) {}
 }

@@ -1,29 +1,23 @@
-//! Decoy-forwarding: make an Oxide server byte-for-byte indistinguishable from an ordinary
-//! QUIC/HTTP-3 endpoint under **active probing**.
+//! Decoy-forwarding: answer an unauthenticated QUIC probe with a response from a real server.
 //!
-//! The authenticated QUIC Initial (see [`oxide_mimicry::quic`]) already makes forged, stale,
-//! and replayed Initials get *no response* — the port looks dead to a prober. But *silence
-//! itself* can be a weak signal: a real QUIC server answers a well-formed Initial (with a
-//! handshake or a Retry), so a port that never answers *anything* is at least suspicious.
+//! The authenticated Initial (see `oxide_mimicry::quic`) makes forged, stale and replayed Initials
+//! get no response. But silence is also a signal: a real QUIC server answers a well-formed Initial.
 //!
-//! Decoy-forwarding closes that gap. Instead of dropping an unauthenticated first-contact
-//! datagram, the server **splices that source to a configured decoy backend** — ideally a
-//! real TLS/QUIC site co-hosted on the box — and relays both directions transparently. The
-//! prober's crafted Initial reaches a genuine server and comes back with a genuine response,
-//! so the port answers exactly like the ordinary web endpoint it is pretending to be. A
-//! source classified as a prober stays spliced for the flow's lifetime.
+//! With a decoy backend, the server forwards an unauthenticated first datagram to that backend and
+//! relays both directions. The prober gets a genuine response, from our own port. The source stays
+//! with the backend for the life of the flow.
 //!
 //! Mechanically this is the [`oxide_relay`] pattern, triggered by an auth failure rather
 //! than a routing table: one private upstream UDP socket per prober source, and a pump task
 //! that copies backend replies back to the prober **through the main listen socket**, so the
 //! answer appears to come from the server's own port. Pure tokio UDP; no root.
 //!
-//! Threat model: the disguise is strongest when `backend` is a *real* service you actually
-//! host (so the response is a genuine one for that endpoint). Caveats: our mimicry Initial
-//! is not a byte-perfect QUIC Initial, so a strict backend may reject it (still a *response*,
-//! just an error one); and a global observer could in principle compare timing/behaviour of
-//! authenticated vs decoyed flows. This defeats the common case — an active prober poking the
-//! port to distinguish a circumvention server from a web server.
+//! Limits:
+//!   * Only the `quic` transport has it, and it is off until `decoy_backend` is set.
+//!   * It works best when `backend` is a real service on the same host.
+//!   * It does not hide the authenticated flows. Our Initial is not valid QUIC, so an observer can
+//!     find them, and can compare their behaviour with the flows that go to the backend.
+//!   * A prober with an account has the obfuscation key and can make a valid Initial.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

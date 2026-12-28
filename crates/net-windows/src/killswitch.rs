@@ -7,11 +7,12 @@
 //! `disable` is a safe no-op. `TODO(windows)`.
 
 use std::io;
-use std::net::IpAddr;
 
-/// Arm the kill switch: block all outbound except loopback, the tunnel, and the WG server
-/// endpoint. Not yet implemented on Windows (see module note).
-pub fn enable(_server_ip: IpAddr, _server_port: u16, _tun_if: &str) -> io::Result<()> {
+use oxide_common::killswitch::PermittedEndpoint;
+
+/// Arm the kill switch: block all outbound except loopback, the tunnel, and the given
+/// endpoints. Not yet implemented on Windows (see module note).
+pub fn enable(_tun_if: &str, _endpoints: &[PermittedEndpoint]) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Windows kill switch: not yet implemented (TODO: WFP filters / netsh advfirewall)",
