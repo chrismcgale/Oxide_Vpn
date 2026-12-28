@@ -88,7 +88,7 @@ The project page on the portfolio site is
 |---------|--------------|-------|
 | Full tunnel | IPv4 goes to the server, which applies NAT. | The control plane gives only IPv4 addresses. The client makes the IPv6 default route unreachable, so IPv6 does not go around the tunnel. Networks on the local link stay direct. |
 | Kill switch (`--kill-switch`) | An nftables rule set drops all other IPv4 and IPv6 output. It is active before the first request and across each reconnect, server change, error and crash. | Off by default. Without it, traffic uses the normal route during a reconnect. The first DNS lookup of the control plane occurs before it starts. DHCP and ARP are not blocked. |
-| Reconnect | A new server after a lost link, with backoff. The device key can stay the same. | WireGuard needs up to 150 s to show that an active link is dead. |
+| Reconnect | A new server after a lost link, with backoff. The client chooses the lowest load, and then the shortest delay. The device key can stay the same. | WireGuard needs up to 150 s to show that an active link is dead. The kill switch blocks the delay probes, so with it the first of the equal servers is used. |
 | DNS | `systemd-resolved`, or `/etc/resolv.conf`. | A NetworkManager setup without `systemd-resolved` can put its own server back. |
 | Split tunnel | Include or exclude networks. | By address, not by application. Not with the kill switch. |
 

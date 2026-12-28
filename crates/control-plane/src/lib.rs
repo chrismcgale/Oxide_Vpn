@@ -470,26 +470,11 @@ async fn best_server(
         .filter(|s| s.healthy)
         .filter(|s| country.is_none_or(|c| eq_ci(&s.country, c)))
         .filter(|s| city.is_none_or(|c| eq_ci(&s.city, c)))
-        .min_by(|a, b| {
-            load_factor(a)
-                .partial_cmp(&load_factor(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.active_peers.cmp(&b.active_peers))
-        });
+        .min_by(ServerInfo::cmp_load);
 
     candidate
         .map(Json)
         .ok_or_else(|| AppError::NotFound("no server matches the requested criteria".into()))
-}
-
-/// Fraction of capacity in use (lower is better). Uncapped servers compare by raw
-/// active-peer count.
-fn load_factor(s: &ServerInfo) -> f64 {
-    if s.capacity > 0 {
-        s.active_peers as f64 / s.capacity as f64
-    } else {
-        s.active_peers as f64
-    }
 }
 
 fn eq_ci(field: &Option<String>, want: &str) -> bool {

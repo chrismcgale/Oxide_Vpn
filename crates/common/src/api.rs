@@ -57,6 +57,17 @@ pub struct ServerInfo {
     pub pq_public_key: Option<String>,
 }
 
+impl ServerInfo {
+    /// Order by load, the lowest first: the used part of the capacity, then the number of peers.
+    /// A server with no capacity limit compares by its number of peers.
+    pub fn cmp_load(&self, other: &Self) -> std::cmp::Ordering {
+        let factor = |s: &Self| f64::from(s.active_peers) / f64::from(s.capacity.max(1));
+        factor(self)
+            .total_cmp(&factor(other))
+            .then(self.active_peers.cmp(&other.active_peers))
+    }
+}
+
 fn default_true() -> bool {
     true
 }
