@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use oxide_common::keys::{generate_secret, public_from_secret};
 use oxide_common::TunQueue;
-use oxide_wg_core::{Daita, Engine, MimicTransport, PeerParams, Transport};
+use oxide_wg_core::{Daita, Engine, EngineHandle, MimicTransport, PeerParams, Transport};
 
 /// In-memory stand-in for a TUN device. `recv` yields packets the test injected
 /// (as if the OS wanted to send them out); `send` captures packets the engine wrote
@@ -1066,6 +1066,151 @@ async fn psk_rotates_at_runtime_without_reconnect() {
         !crosses(&client_inject, &mut srv_capture, Duration::from_secs(2)).await,
         "a one-sided PSK rotation must break the tunnel (PSK is enforced)"
     );
+}
+
+/// A client and a server with the same first PSK, and packet flows in both directions.
+struct RotationLab {
+    client: EngineHandle<MockTun>,
+    server: EngineHandle<MockTun>,
+    client_peer: PeerParams,
+    server_peer: PeerParams,
+    /// Injected packets, and packets that arrived, for each direction.
+    up: (UnboundedSender<Vec<u8>>, UnboundedReceiver<Vec<u8>>),
+    down: (UnboundedSender<Vec<u8>>, UnboundedReceiver<Vec<u8>>),
+}
+
+impl RotationLab {
+    async fn new() -> Self {
+        let (server_priv, client_priv) = (generate_secret(), generate_secret());
+        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_peer = PeerParams {
+            public_key: public_from_secret(&server_priv),
+            preshared_key: Some([1; 32]),
+            endpoint: Some(server_udp.local_addr().unwrap()),
+            allowed_ips: vec!["10.8.0.0/24".parse().unwrap()],
+            persistent_keepalive: Some(5),
+        };
+        let server_peer = PeerParams {
+            public_key: public_from_secret(&client_priv),
+            preshared_key: Some([1; 32]),
+            endpoint: None,
+            allowed_ips: vec!["10.8.0.2/32".parse().unwrap()],
+            persistent_keepalive: None,
+        };
+        let (server_tun, down_tx, up_rx) = MockTun::pair();
+        let (client_tun, up_tx, down_rx) = MockTun::pair();
+        let server = Engine::build(
+            &server_priv,
+            vec![server_peer.clone()],
+            Transport::plain(server_udp),
+            server_tun,
+        );
+        let client = Engine::build(
+            &client_priv,
+            vec![client_peer.clone()],
+            Transport::plain(client_udp),
+            client_tun,
+        );
+        let mut lab = RotationLab {
+            client: client.handle(),
+            server: server.handle(),
+            client_peer,
+            server_peer,
+            up: (up_tx, up_rx),
+            down: (down_tx, down_rx),
+        };
+        tokio::spawn(server.run());
+        tokio::spawn(client.run());
+        // The first packets can wait for the handshake. Do not count them.
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        while lab.run(Duration::from_millis(200)).await != (0, 0) {
+            assert!(tokio::time::Instant::now() < end, "no first tunnel");
+        }
+        lab
+    }
+
+    fn with_psk(peer: &PeerParams, psk: [u8; 32]) -> PeerParams {
+        PeerParams {
+            preshared_key: Some(psk),
+            ..peer.clone()
+        }
+    }
+
+    /// Send one packet each 10 ms in each direction for `time`. Returns the lost packets
+    /// (client to server, server to client).
+    async fn run(&mut self, time: Duration) -> (usize, usize) {
+        let (client, server) = (Ipv4Addr::new(10, 8, 0, 2), Ipv4Addr::new(10, 8, 0, 1));
+        let sent = (time.as_millis() / 10) as usize;
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..sent {
+            tick.tick().await;
+            let _ = self.up.0.send(ipv4_packet(client, server, b"up"));
+            let _ = self.down.0.send(ipv4_packet(server, client, b"down"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let count =
+            |rx: &mut UnboundedReceiver<Vec<u8>>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+        (
+            sent.saturating_sub(count(&mut self.up.1)),
+            sent.saturating_sub(count(&mut self.down.1)),
+        )
+    }
+}
+
+/// The server learns a new PSK only at its next poll, so the ends never rotate at one time.
+#[tokio::test]
+async fn psk_rotation_loses_no_packet_when_the_ends_rotate_at_different_times() {
+    for client_first in [true, false] {
+        let mut lab = RotationLab::new().await;
+        let overlap = Duration::from_secs(8);
+        let before = lab.client.stats();
+        let client_peer = RotationLab::with_psk(&lab.client_peer, [2; 32]);
+        let server_peer = RotationLab::with_psk(&lab.server_peer, [2; 32]);
+
+        if client_first {
+            lab.client.rotate_psk_with_overlap(client_peer, overlap);
+        } else {
+            lab.server
+                .rotate_psk_with_overlap(server_peer.clone(), overlap);
+        }
+        let lost = lab.run(Duration::from_secs(2)).await;
+        assert_eq!(
+            lost,
+            (0, 0),
+            "one end rotated, client first: {client_first}"
+        );
+        // The watchdog of the client reads this age. `None` would end the tunnel.
+        assert!(lab.client.stats().handshake_age_secs.is_some());
+
+        if client_first {
+            lab.server.rotate_psk_with_overlap(server_peer, overlap);
+        } else {
+            let client_peer = RotationLab::with_psk(&lab.client_peer, [2; 32]);
+            lab.client.rotate_psk_with_overlap(client_peer, overlap);
+        }
+        // Longer than the overlap: at the end, only a session with the new PSK can work.
+        let lost = lab.run(overlap + Duration::from_secs(1)).await;
+        assert_eq!(
+            lost,
+            (0, 0),
+            "both ends rotated, client first: {client_first}"
+        );
+        let after = lab.client.stats();
+        assert!(after.tx_bytes > before.tx_bytes && after.rx_bytes > before.rx_bytes);
+    }
+}
+
+#[tokio::test]
+async fn the_old_session_ends_with_the_overlap() {
+    let mut lab = RotationLab::new().await;
+    let peer = RotationLab::with_psk(&lab.client_peer, [3; 32]);
+    lab.client
+        .rotate_psk_with_overlap(peer, Duration::from_secs(1));
+    assert_eq!(lab.run(Duration::from_millis(500)).await, (0, 0));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (up, down) = lab.run(Duration::from_millis(500)).await;
+    assert_eq!((up, down), (50, 50), "the server never got the new PSK");
 }
 
 #[tokio::test]

@@ -120,7 +120,7 @@ client address and the traffic.*
 | Feature | What it does | Limit |
 |---------|--------------|-------|
 | Multihop | An entry relay forwards encrypted UDP to the exit. The entry does not see the destination, and the exit does not see your address. | An entry and an exit that work together see both. The control plane knows the pair. It does not carry `mimic`. |
-| Post-quantum | An ML-KEM-768 secret becomes the WireGuard preshared key, in addition to X25519. The key can rotate on a live tunnel. | On only if the server has a key, and the client does not warn if it has none. The server key is static, so a stolen seed and stored ciphertexts give all the keys. At the default 15 s server poll, a rotation can stop traffic for approximately 12 s. |
+| Post-quantum | An ML-KEM-768 secret becomes the WireGuard preshared key, in addition to X25519. The key can rotate on a live tunnel. | On only if the server has a key, and the client does not warn if it has none. The server key is static, so a stolen seed and stored ciphertexts give all the keys. The old key stays usable for up to 60 s during a rotation, so that traffic does not stop. |
 | `obfs` | Hides the WireGuard header and the exact packet sizes. | The result is a flow of random bytes, which a filter can block. |
 | `quic` | Puts QUIC-like headers on UDP packets. An unauthenticated probe gets no answer, or the answer of a decoy server. | A QUIC parser can tell that it is not QUIC. The decoy is off by default. A full-size packet is more than 1500 bytes and fragments. |
 | `mimic` | Puts the tunnel in TLS-format records over TCP. | It is not a TLS session, and an active probe can tell. |

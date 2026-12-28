@@ -365,7 +365,9 @@ crypto/format parts; seccomp test runs in CI.
   `peers_with_rotated_psk`). **client-core**: `ConnectRequest.rekey_interval` drives a `rekey_loop`
   alongside `run_tunnel` (re-encapsulate → re-register → local `replace_peer`, no reconnect;
   `build_rekey_context` gates to single-hop PQ, unit-tested); `oxide-client connect --rekey-secs
-  N`. **Server-first ordering** (`REKEY_SERVER_GRACE`): the client waits ~a poll after
+  N`. *Superseded:* `EngineHandle::rotate_psk` now keeps the old
+  session until the new one is confirmed, so the order below is not necessary.
+  **Server-first ordering** (`REKEY_SERVER_GRACE`): the client waits ~a poll after
   re-registering so the server applies the new PSK first, keeping its current session live during
   the grace, so its fresh handshake lands on a ready server (a ~1s blip, not a ~5s boringtun-retry
   blackhole). 174 tests. **Live-verified** `scripts/netns-rekey-test.sh` (CP-mediated PQ tunnel,

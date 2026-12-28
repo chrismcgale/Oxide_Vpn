@@ -6,9 +6,11 @@
 //! `.await` — so a blocking mutex is correct and cheap here.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use boringtun::noise::Tunn;
+use boringtun::noise::{Tunn, TunnResult};
 use ipnet::IpNet;
 use oxide_daita::Shaper;
 
@@ -33,6 +35,17 @@ pub struct Peer {
     /// its own so a multi-peer engine (a server shaping toward every client — bidirectional 4A)
     /// drains each peer's real datagrams into cells sent to *that* peer's endpoint.
     pub shaper: OnceLock<Arc<Shaper>>,
+
+    /// The peer before a PSK rotation, and when to forget it. It carries the traffic until this
+    /// peer has a session with the new PSK. See [`Peer::succeed`].
+    previous: Mutex<Option<(Arc<Peer>, Instant)>>,
+    /// This peer's own session is confirmed by the far end.
+    established: AtomicBool,
+    /// The engine must send a handshake initiation. Without traffic on the new `Tunn`, boringtun
+    /// does not start one.
+    start_handshake: AtomicBool,
+    /// Bytes (tx, rx) of the sessions that are forgotten.
+    earlier_bytes: Mutex<(u64, u64)>,
 }
 
 impl Peer {
@@ -48,7 +61,93 @@ impl Peer {
             allowed_ips,
             public_key,
             shaper: OnceLock::new(),
+            previous: Mutex::new(None),
+            established: AtomicBool::new(false),
+            start_handshake: AtomicBool::new(false),
+            earlier_bytes: Mutex::new((0, 0)),
         }
+    }
+
+    /// Make this new peer the successor of `old`, which has a different PSK. The old session
+    /// stays in use until the new one is confirmed, for `overlap` at most. The two ends rotate at
+    /// different times, so without this overlap no packet passes between the two moments.
+    pub fn succeed(&self, old: &Arc<Peer>, overlap: Duration) {
+        // If `old` has no session of its own yet, its predecessor is the one in use.
+        let carrier = old.predecessor_in_use().unwrap_or_else(|| old.clone());
+        let (_, tx, rx) = old.stats();
+        let (_, carrier_tx, carrier_rx, _, _) = carrier.tunn.lock().unwrap().stats();
+        *self.earlier_bytes.lock().unwrap() = (tx - carrier_tx as u64, rx - carrier_rx as u64);
+        *self.previous.lock().unwrap() = Some((carrier, Instant::now() + overlap));
+        // A server has no configured endpoint, only the learned one. Only the end with a
+        // configured endpoint starts the handshake.
+        let mut endpoint = self.endpoint.lock().unwrap();
+        self.start_handshake
+            .store(endpoint.is_some(), Ordering::Relaxed);
+        *endpoint = endpoint.or(old.endpoint());
+        if let Some(shaper) = old.shaper.get() {
+            let _ = self.shaper.set(shaper.clone());
+        }
+    }
+
+    /// The peer before the rotation, if it is not forgotten yet.
+    pub fn previous(&self) -> Option<Arc<Peer>> {
+        self.previous
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(p, _)| p.clone())
+    }
+
+    /// The previous peer, while this peer has no confirmed session.
+    fn predecessor_in_use(&self) -> Option<Arc<Peer>> {
+        if self.established.load(Ordering::Acquire) {
+            return None;
+        }
+        self.previous()
+    }
+
+    /// The far end answered on this peer's own session: a handshake response or data.
+    pub fn set_established(&self) {
+        self.established.store(true, Ordering::Release);
+    }
+
+    /// Forget the previous peer, and its session keys, when its time is over.
+    pub fn expire_previous(&self) {
+        let mut previous = self.previous.lock().unwrap();
+        if let Some((old, _)) = previous.take_if(|(_, until)| *until <= Instant::now()) {
+            let (_, tx, rx, _, _) = old.tunn.lock().unwrap().stats();
+            let mut earlier = self.earlier_bytes.lock().unwrap();
+            earlier.0 += tx as u64;
+            earlier.1 += rx as u64;
+        }
+    }
+
+    /// Whether the engine must start a handshake now. Returns `true` one time for each rotation.
+    pub fn take_start_handshake(&self) -> bool {
+        self.start_handshake.swap(false, Ordering::Relaxed)
+    }
+
+    /// Encrypt one packet from the TUN device with the session in use.
+    pub fn encapsulate<'a>(&self, packet: &[u8], out: &'a mut [u8]) -> TunnResult<'a> {
+        let carrier = self.predecessor_in_use();
+        let peer = carrier.as_deref().unwrap_or(self);
+        let mut tunn = peer.tunn.lock().unwrap();
+        tunn.encapsulate(packet, out)
+    }
+
+    /// Time since the last handshake, and bytes (tx, rx), over a rotation.
+    pub fn stats(&self) -> (Option<Duration>, u64, u64) {
+        let (mut since, tx, rx, _, _) = self.tunn.lock().unwrap().stats();
+        let (mut tx_total, mut rx_total) = *self.earlier_bytes.lock().unwrap();
+        tx_total += tx as u64;
+        rx_total += rx as u64;
+        if let Some(old) = self.previous() {
+            let (old_since, tx, rx, _, _) = old.tunn.lock().unwrap().stats();
+            since = since.into_iter().chain(old_since).min();
+            tx_total += tx as u64;
+            rx_total += rx as u64;
+        }
+        (since, tx_total, rx_total)
     }
 
     /// This peer's shaper queue, creating it (with `cell_size`) on first use.
