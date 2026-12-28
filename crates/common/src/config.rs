@@ -132,9 +132,15 @@ pub struct InterfaceConfig {
     #[serde(default)]
     pub mtu: Option<u32>,
 
-    /// DNS server to install while the tunnel is up (client-side; used from M4 on).
+    /// DNS server to install while the tunnel is up (client-side). A full tunnel needs it, or
+    /// [`Self::keep_system_dns`].
     #[serde(default)]
     pub dns: Option<IpAddr>,
+
+    /// Permit a full tunnel with no `dns`. The system resolver is usually on the local network,
+    /// so the DNS queries then go around the tunnel.
+    #[serde(default)]
+    pub keep_system_dns: bool,
 
     /// Stealth mode: a 32-byte pre-shared obfuscation key (base64). When set, all
     /// WireGuard datagrams are wrapped by the obfuscation layer so DPI can't fingerprint

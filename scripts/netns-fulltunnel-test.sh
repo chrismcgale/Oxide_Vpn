@@ -59,12 +59,13 @@ public_key = "$CPUB"
 allowed_ips = ["10.8.0.2/32"]
 EOF
 
-# Full tunnel: 0.0.0.0/0. No dns field (a namespace shares the host's /etc/resolv.conf, so we
-# deliberately don't touch DNS here — the DNS backend is covered separately).
+# Full tunnel: 0.0.0.0/0. A namespace shares the host's /etc/resolv.conf, so this test does not
+# change DNS. netns-leak-test.sh tests DNS with a private copy of that file.
 cat > "$DIR/client.toml" <<EOF
 [interface]
 private_key = "$CPRIV"
 address = "10.8.0.2/24"
+keep_system_dns = true
 [[peer]]
 public_key = "$SPUB"
 endpoint = "10.50.0.3:51820"

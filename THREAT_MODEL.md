@@ -32,8 +32,9 @@ An application can protect its plaintext after the exit with TLS or a similar pr
 | Adversary | Protection | Evidence |
 |-----------|------------|----------|
 | Reads the traffic on the path | WireGuard (boringtun) from the client to the exit. | Loopback tests, `netns-interop-test.sh` |
-| Waits for the tunnel to fail | The kill switch drops all output that is not permitted. It stays across a reconnect, an error and a crash. | `supervise_tests.rs`, `tests/live.rs`, `netns-leak-test.sh` |
+| Waits for the tunnel to fail | The kill switch drops all output and all forwarded traffic that is not permitted. It stays across a reconnect, an error and a crash. | `supervise_tests.rs`, `tests/live.rs`, `netns-leak-test.sh` |
 | Uses IPv6 to see traffic around an IPv4 tunnel | The IPv6 default route is unreachable. The kill switch covers both families. | `tests/live.rs`, `netns-leak-test.sh` |
+| Reads DNS queries on the local network | A full tunnel uses a resolver inside the tunnel, with its own host route. Without one, the client does not connect. `--keep-system-dns` removes this protection. | `tests/live.rs`, `netns-leak-test.sh` |
 | Injects routes through DHCP | The kill switch drops traffic that leaves by the wrong interface. **Without the kill switch there is no protection.** | The drop policy is tested. This attack is not. |
 | Records traffic now and has a quantum computer later | An ML-KEM-768 secret in the WireGuard preshared key, if the server has a key. | `pq_flow.rs`, `netns-rekey-test.sh` |
 | Controls one multihop server | The entry has no plaintext. The exit has no client address. | `multihop_flow.rs` |
@@ -73,12 +74,13 @@ An application can protect its plaintext after the exit with TLS or a similar pr
 
 The switch is active from before the first request to the control plane until the user disconnects.
 It permits loopback, the tunnel interface, the current server, and the control plane. An IPv6
-endpoint also needs neighbour discovery.
+endpoint also needs neighbour discovery. Traffic that the host forwards for containers, virtual
+machines or a hotspot can use only the tunnel interface.
 
 - **A deliberate disconnect opens it.** Ctrl-C, SIGTERM, a disconnect in the TUI, or a stop of
   `oxide-agentd` restores the routes and DNS, and normal traffic starts again.
-- **Nothing else opens it.** After a crash the host has no network until
-  `sudo oxide-client unblock`.
+- **Nothing else opens it.** After a crash the host, and all networks behind it, have no
+  connection until `sudo oxide-client unblock`.
 - **Before it starts**, one DNS lookup finds the control plane. That lookup is visible to the local
   network. The session then uses the same addresses.
 

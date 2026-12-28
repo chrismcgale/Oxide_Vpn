@@ -63,6 +63,7 @@ cat > "$DIR/client.toml" <<EOF
 [interface]
 private_key = "$CPRIV"
 address = "10.8.0.2/24"
+keep_system_dns = true
 split_exclude = ["10.60.0.0/24"]
 [[peer]]
 public_key = "$SPUB"
