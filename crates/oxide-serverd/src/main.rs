@@ -560,7 +560,7 @@ async fn poll_control_plane<T: TunQueue>(
                 handle.reconcile(desired);
                 for p in rotated {
                     info!("rotating PSK for a peer (fresh handshake)");
-                    handle.replace_peer(p);
+                    handle.rotate_psk(p);
                 }
             }
             Err(e) => warn!(error = %e, "failed to fetch peers from control plane"),

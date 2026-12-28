@@ -24,7 +24,7 @@
 //! buffer and copy the bytes out — never across an `.await`.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -150,6 +150,19 @@ impl Drop for AbortGuard {
         }
     }
 }
+
+/// What one inbound datagram gives.
+struct Decapsulated {
+    /// Datagrams to send back to the peer.
+    to_network: Vec<Vec<u8>>,
+    /// The inner packet, if the datagram carried one with a permitted source.
+    to_tun: Option<Vec<u8>>,
+}
+
+/// How long the old session stays usable after a PSK rotation. The far end rotates on its next
+/// control-plane poll (15 s by default), and WireGuard retries a handshake every 5 s. WireGuard
+/// refuses a key after 180 s and starts a new handshake at 120 s, so 60 s stays inside its limit.
+pub const PSK_OVERLAP: Duration = Duration::from_secs(60);
 
 /// A peer is counted as "active" if it completed a handshake within this window.
 /// WireGuard rekeys about every 2 minutes, so 3 minutes catches live sessions
@@ -493,8 +506,7 @@ impl<T: TunQueue> Engine<T> {
 
             let (datagram, endpoint) = {
                 let mut out = [0u8; MAX_PKT];
-                let mut tunn = peer.tunn.lock().unwrap();
-                match tunn.encapsulate(packet, &mut out) {
+                match peer.encapsulate(packet, &mut out) {
                     TunnResult::WriteToNetwork(d) => (Some(d.to_vec()), peer.endpoint()),
                     TunnResult::Done => (None, None),
                     TunnResult::Err(e) => {
@@ -578,50 +590,12 @@ impl<T: TunQueue> Engine<T> {
 
         for (id, peer) in candidates {
             shared.decap_probes.fetch_add(1, Ordering::Relaxed);
-            // Collect boringtun's outputs while holding the lock, then act after
-            // releasing it (we must not .await while the Tunn mutex is held).
-            let mut to_network: Vec<Vec<u8>> = Vec::new();
-            let mut to_tun: Option<Vec<u8>> = None;
-            let mut errored = false;
-
-            {
-                let mut tunn = peer.tunn.lock().unwrap();
-                let mut buf = [0u8; MAX_PKT];
-                match tunn.decapsulate(Some(src.ip()), &datagram, &mut buf) {
-                    TunnResult::Done => {}
-                    TunnResult::Err(_) => errored = true,
-                    TunnResult::WriteToNetwork(d) => {
-                        to_network.push(d.to_vec());
-                        // Drain any further queued datagrams (handshake follow-ups).
-                        loop {
-                            let mut b2 = [0u8; MAX_PKT];
-                            match tunn.decapsulate(None, &[], &mut b2) {
-                                TunnResult::WriteToNetwork(d2) => to_network.push(d2.to_vec()),
-                                _ => break,
-                            }
-                        }
-                    }
-                    TunnResult::WriteToTunnelV4(pkt, addr) => {
-                        if shared.table.read().unwrap().source_ok(addr.into(), &id) {
-                            to_tun = Some(pkt.to_vec());
-                        } else {
-                            warn!(%addr, "inbound source not in allowed_ips; dropping");
-                        }
-                    }
-                    TunnResult::WriteToTunnelV6(pkt, addr) => {
-                        if shared.table.read().unwrap().source_ok(addr.into(), &id) {
-                            to_tun = Some(pkt.to_vec());
-                        } else {
-                            warn!(%addr, "inbound source not in allowed_ips; dropping");
-                        }
-                    }
-                }
-            }
-
-            if errored {
+            let Some(Decapsulated { to_network, to_tun }) =
+                Self::decapsulate(shared, id, &peer, &datagram, src)
+            else {
                 // Wrong peer (or a genuinely bad packet): try the next candidate.
                 continue;
-            }
+            };
 
             // This peer owns the datagram. Learn/refresh its endpoint (roaming) and
             // cache the source -> peer mapping.
@@ -647,16 +621,86 @@ impl<T: TunQueue> Engine<T> {
         }
     }
 
+    /// Decrypt one datagram with the sessions of `peer`. Returns `None` if the datagram is
+    /// not from this peer.
+    fn decapsulate(
+        shared: &Shared<T>,
+        id: PeerId,
+        peer: &Peer,
+        datagram: &[u8],
+        src: SocketAddr,
+    ) -> Option<Decapsulated> {
+        let first = Self::decapsulate_with(shared, id, &peer.tunn, datagram, src);
+        if first.is_some() {
+            // An initiation does not show that the far end has the new PSK. A response or data
+            // does.
+            if matches!(datagram.first(), Some(2 | 4)) {
+                peer.set_established();
+            }
+            return first;
+        }
+        // During a PSK rotation, the far end can still send data on the old session.
+        parse_recv_index(datagram)?;
+        let previous = peer.previous()?;
+        Self::decapsulate_with(shared, id, &previous.tunn, datagram, src)
+    }
+
+    fn decapsulate_with(
+        shared: &Shared<T>,
+        id: PeerId,
+        tunn: &Mutex<Tunn>,
+        datagram: &[u8],
+        src: SocketAddr,
+    ) -> Option<Decapsulated> {
+        // Collect boringtun's outputs while holding the lock; the caller acts after it is
+        // released (we must not .await while the Tunn mutex is held).
+        let mut to_network: Vec<Vec<u8>> = Vec::new();
+        let mut to_tun: Option<Vec<u8>> = None;
+        let mut tunn = tunn.lock().unwrap();
+        let mut buf = [0u8; MAX_PKT];
+        let mut accept = |pkt: &[u8], addr: IpAddr| {
+            if shared.table.read().unwrap().source_ok(addr, &id) {
+                to_tun = Some(pkt.to_vec());
+            } else {
+                warn!(%addr, "inbound source not in allowed_ips; dropping");
+            }
+        };
+        match tunn.decapsulate(Some(src.ip()), datagram, &mut buf) {
+            TunnResult::Done => {}
+            TunnResult::Err(_) => return None,
+            TunnResult::WriteToNetwork(d) => {
+                to_network.push(d.to_vec());
+                // Drain any further queued datagrams (handshake follow-ups).
+                loop {
+                    let mut b2 = [0u8; MAX_PKT];
+                    match tunn.decapsulate(None, &[], &mut b2) {
+                        TunnResult::WriteToNetwork(d2) => to_network.push(d2.to_vec()),
+                        _ => break,
+                    }
+                }
+            }
+            TunnResult::WriteToTunnelV4(pkt, addr) => accept(pkt, addr.into()),
+            TunnResult::WriteToTunnelV6(pkt, addr) => accept(pkt, addr.into()),
+        }
+        Some(Decapsulated { to_network, to_tun })
+    }
+
     async fn timer_loop(shared: Arc<Shared<T>>) -> std::io::Result<()> {
         let mut tick = interval(TIMER_TICK);
         loop {
             tick.tick().await;
             let peers = shared.table.read().unwrap().snapshot();
             for (_id, peer) in peers {
+                peer.expire_previous();
                 let datagram = {
                     let mut buf = [0u8; MAX_PKT];
                     let mut tunn = peer.tunn.lock().unwrap();
-                    match tunn.update_timers(&mut buf) {
+                    let result = if peer.take_start_handshake() {
+                        tunn.format_handshake_initiation(&mut buf, false)
+                    } else {
+                        tunn.update_timers(&mut buf)
+                    };
+                    match result {
                         TunnResult::WriteToNetwork(d) => Some(d.to_vec()),
                         TunnResult::Err(e) => {
                             debug!(?e, "timer tick error (likely connection reset)");
@@ -694,12 +738,24 @@ impl<T: TunQueue> EngineHandle<T> {
         self.prune_caches(id);
     }
 
-    /// Replace a peer's session with a fresh one built from `params` — used to **rotate the
-    /// preshared key** at runtime (boringtun fixes the PSK at `Tunn::new`, so a rotation must
-    /// recreate the `Tunn`). The old session and its keys drop; a new handshake follows, so the
-    /// far end must rotate to the same PSK for traffic to resume. Endpoint/allowed-IPs/keepalive
-    /// come from `params` (a server passes `endpoint: None` and re-learns it from the next
-    /// inbound packet). Demux caches for this peer are pruned, like `remove_peer`.
+    /// Rotate a peer to the PSK in `params`, with no break in the traffic.
+    ///
+    /// boringtun fixes the PSK at `Tunn::new`, so a rotation needs a new `Tunn` and a new
+    /// handshake, and that handshake succeeds only when both ends have the new PSK. The old
+    /// session carries the traffic until then, for [`PSK_OVERLAP`] at most. The two ends can
+    /// rotate in any order.
+    pub fn rotate_psk(&self, params: PeerParams) {
+        self.rotate_psk_with_overlap(params, PSK_OVERLAP);
+    }
+
+    /// [`EngineHandle::rotate_psk`] with a different overlap.
+    pub fn rotate_psk_with_overlap(&self, params: PeerParams, overlap: Duration) {
+        self.shared.table.write().unwrap().rotate(params, overlap);
+    }
+
+    /// Replace a peer and drop its old session and keys immediately. No packet passes until a new
+    /// handshake completes. Demux caches for this peer are pruned, like `remove_peer`. For a new
+    /// PSK on a live tunnel, use [`EngineHandle::rotate_psk`].
     pub fn replace_peer(&self, params: PeerParams) {
         let id = params.public_key.0;
         {
@@ -743,7 +799,7 @@ impl<T: TunQueue> EngineHandle<T> {
         let mut rx_bytes = 0u64;
         let mut handshake_age_secs: Option<u64> = None;
         for (_, p) in &peers {
-            let (since, tx, rx, _, _) = p.tunn.lock().unwrap().stats();
+            let (since, tx, rx) = p.stats();
             if let Some(d) = since {
                 if d < ACTIVE_WINDOW {
                     active_peers += 1;
@@ -752,8 +808,8 @@ impl<T: TunQueue> EngineHandle<T> {
                 let secs = d.as_secs();
                 handshake_age_secs = Some(handshake_age_secs.map_or(secs, |m| m.min(secs)));
             }
-            tx_bytes += tx as u64;
-            rx_bytes += rx as u64;
+            tx_bytes += tx;
+            rx_bytes += rx;
         }
         EngineStats {
             total_peers,

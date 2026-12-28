@@ -21,7 +21,7 @@ pub mod transport;
 pub mod testutil;
 
 pub use daita::Daita;
-pub use engine::{Engine, EngineHandle, EngineStats, PeerParams, WeakEngineHandle};
+pub use engine::{Engine, EngineHandle, EngineStats, PeerParams, WeakEngineHandle, PSK_OVERLAP};
 pub use mimic::MimicTransport;
 pub use table::PeerId;
 pub use transport::Transport;

@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::Tunn;
@@ -83,6 +84,18 @@ impl PeerTable {
             id,
             Arc::new(Peer::new(tunn, p.endpoint, p.allowed_ips, p.public_key)),
         );
+    }
+
+    /// Replace a peer's `Tunn` for a new PSK, and keep the old session for `overlap`. A peer that
+    /// is not in the table is added.
+    pub fn rotate(&mut self, p: PeerParams, overlap: Duration) {
+        let id = p.public_key.0;
+        let old = self.get(&id);
+        self.remove(&id);
+        self.add(p);
+        if let (Some(old), Some(new)) = (old, self.get(&id)) {
+            new.succeed(&old, overlap);
+        }
     }
 
     /// Remove a peer and its routes. Its `Tunn` (and session keys) drop here.
