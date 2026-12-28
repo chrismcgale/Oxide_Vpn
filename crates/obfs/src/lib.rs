@@ -2,8 +2,9 @@
 //!
 //! WireGuard is easy for DPI to fingerprint and block: its handshake messages have
 //! fixed sizes (148 / 92 bytes) and recognizable type/MAC byte patterns. This layer
-//! wraps each UDP datagram so it becomes an indistinguishable high-entropy blob with no
-//! fixed header and a randomized size — defeating fingerprint-based blocking.
+//! wraps each UDP datagram so that the WireGuard header bytes and exact sizes are not visible. The
+//! result is high-entropy bytes with no fixed header. That itself is a pattern: a filter that
+//! blocks unknown high-entropy flows can still block it.
 //!
 //! Frame:
 //! ```text
@@ -12,11 +13,10 @@
 //! The nonce is random per packet, so identical payloads produce different ciphertext
 //! and there is no static prefix to match. Padding rounds the *total* datagram size up
 //! to one of a few fixed [`BUCKETS`], so the exact WireGuard message sizes (148/92-byte
-//! handshakes, small keepalives) collapse into a handful of indistinguishable sizes —
-//! the size dimension of traffic-analysis resistance. This is *obfuscation*, not
+//! handshakes, small keepalives) collapse into a few sizes. This is *obfuscation*, not
 //! authentication — the real security is the WireGuard AEAD underneath, which rejects
-//! any tampering; the obfuscation layer only needs to defeat passive DPI. (Timing-based
-//! cover traffic, and full protocol *mimicry* like WG-in-TLS/QUIC, are future tiers.)
+//! any tampering. The frame has no MAC. All clients of a server share the key, and the control plane
+//! gives it to each account, so it hides the protocol only from an observer without the key.
 //!
 //! Note: obfuscation + bucketing adds overhead, so it reduces the effective path MTU.
 //! Lower the tunnel MTU (e.g. to 1380) when using stealth. Buckets are capped at 1472 so

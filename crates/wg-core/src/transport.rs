@@ -60,9 +60,9 @@ enum Wire {
     Plain(UdpSocket),
     /// Obfuscated UDP: each datagram is wrapped so DPI can't fingerprint it.
     Obfuscated { socket: UdpSocket, key: [u8; 32] },
-    /// TLS-mimicry over TCP: the flow looks like an HTTPS session ("stealth tier 2").
+    /// TLS-mimicry over TCP: the flow has the TLS record format ("stealth tier 2").
     Mimic(MimicTransport),
-    /// QUIC-mimicry over UDP: the flow looks like an HTTP/3 (QUIC) session. UDP-native,
+    /// QUIC-mimicry over UDP: the packets have QUIC-like headers. UDP-native,
     /// so no TCP-over-TCP penalty. First packet to each peer is an **authenticated** QUIC
     /// Initial (keyed MAC + timestamp + nonce), the rest short-header packets. The Initial
     /// authentication makes the endpoint resist active probing: forged, stale, or replayed

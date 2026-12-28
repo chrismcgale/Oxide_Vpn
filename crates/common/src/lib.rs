@@ -9,7 +9,9 @@ pub mod api;
 pub mod config;
 pub mod error;
 pub mod keys;
+pub mod killswitch;
 pub mod profile;
+pub mod secret_file;
 pub mod tun;
 
 pub use config::{

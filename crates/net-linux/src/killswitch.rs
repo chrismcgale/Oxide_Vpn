@@ -1,26 +1,33 @@
 //! Kill switch: block all outbound traffic that doesn't go through the tunnel.
 //!
-//! If the tunnel drops, the OS would normally fall back to the default route and leak
-//! plaintext to the ISP. The kill switch prevents that with an nftables `output` chain whose
-//! policy is `drop`, permitting only:
+//! If the tunnel drops, the OS falls back to the default route and sends plaintext to the ISP.
+//! The kill switch prevents that with an nftables `output` chain whose policy is `drop`. It
+//! permits only:
 //!   * loopback,
 //!   * traffic out the tunnel interface,
-//!   * the encrypted WireGuard UDP to the server endpoint (so the tunnel itself and its
-//!     handshake/rekeys keep working).
+//!   * the endpoints that the caller gives: the VPN server (UDP, or TCP for the `mimic`
+//!     transport) and the control plane (TCP),
+//!   * IPv6 neighbour discovery, but only if one of those endpoints is IPv6. Without it the
+//!     host cannot find the link address of its IPv6 gateway.
 //!
-//! Everything else is dropped, so nothing escapes in the clear even mid-reconnect. Installed
-//! in a dedicated `inet oxide-ks` table so teardown is a single table delete and the host's
-//! other firewall rules are untouched.
+//! The chain is in the `inet` family, so the policy applies to IPv4 and IPv6.
 //!
-//! **2F:** this is built over **netlink** (via `rustables`) — no `nft` binary shell-out. The
-//! permit set is described as pure data ([`permits`]) so the policy stays unit-testable
-//! without touching the kernel; [`apply`] turns it into an nftables transaction. (Server NAT
-//! still uses `nft` — see [`crate::nat`] — because its MSS-clamp rule isn't expressible in
-//! rustables.)
+//! [`enable`] replaces the rules in one transaction, so a change of server has no moment without
+//! a drop policy. This module does not decide when to remove the table. The table stays until
+//! [`disable`], also if the process stops, so a crash blocks traffic and does not leak it.
+//!
+//! Limits: the chain filters IP output only. ARP and raw packet sockets (DHCP clients use these)
+//! are not affected. Every local process can send to a permitted endpoint.
+//!
+//! The rules go over **netlink** (via `rustables`), with no `nft` binary. The permit set is pure
+//! data ([`permits`]) so tests can check the policy without the kernel. (Server NAT still uses
+//! `nft`, see [`crate::nat`], because rustables cannot express its MSS-clamp rule.)
 
 use std::io;
-use std::net::IpAddr;
 
+use oxide_common::killswitch::{PermittedEndpoint, L4};
+use rustables::expr::{Cmp, CmpOp, Meta, MetaType, Payload, Register};
+use rustables::sys::NFT_PAYLOAD_TRANSPORT_HEADER;
 use rustables::{
     Batch, Chain, ChainPolicy, ChainType, Hook, HookClass, MsgType, Protocol, ProtocolFamily, Rule,
     Table,
@@ -35,35 +42,44 @@ const CHAIN: &str = "output";
 pub enum Permit {
     /// Allow traffic leaving via this interface (by name): loopback and the tunnel.
     OutInterface(String),
-    /// Allow the encrypted WireGuard UDP to the server endpoint, so the tunnel itself (and
-    /// its handshakes/rekeys) keeps working even while everything else is blocked.
-    ServerEndpoint(IpAddr, u16),
+    /// Allow traffic to one remote address, protocol and port.
+    Endpoint(PermittedEndpoint),
+    /// Allow one ICMPv6 message type (neighbour solicitation or advertisement).
+    Icmpv6Type(u8),
 }
 
-/// The permit set for a server reachable at `server_ip:server_port` with the tunnel on
-/// `tun_if`: loopback, the tunnel interface, and the encrypted WG UDP to the server. Order is
+/// ICMPv6 neighbour solicitation and neighbour advertisement (RFC 4861).
+const NEIGHBOUR_DISCOVERY: [u8; 2] = [135, 136];
+
+/// The permit set for a tunnel on `tun_if` and the given remote endpoints. The order is
 /// irrelevant (all are `accept`); the chain's `drop` policy blocks the rest.
-pub fn permits(server_ip: IpAddr, server_port: u16, tun_if: &str) -> Vec<Permit> {
-    vec![
+pub fn permits(tun_if: &str, endpoints: &[PermittedEndpoint]) -> Vec<Permit> {
+    let mut permits = vec![
         Permit::OutInterface("lo".to_string()),
         Permit::OutInterface(tun_if.to_string()),
-        Permit::ServerEndpoint(server_ip, server_port),
-    ]
+    ];
+    permits.extend(endpoints.iter().copied().map(Permit::Endpoint));
+    if endpoints.iter().any(|e| e.addr.is_ipv6()) {
+        permits.extend(NEIGHBOUR_DISCOVERY.map(Permit::Icmpv6Type));
+    }
+    permits
 }
 
-/// Install the kill switch. Safe to call repeatedly (drops any existing table first).
-pub fn enable(server_ip: IpAddr, server_port: u16, tun_if: &str) -> io::Result<()> {
-    let _ = disable();
-    apply(&permits(server_ip, server_port, tun_if))
+/// Install the kill switch, or replace the rules of an active one with no gap between them.
+pub fn enable(tun_if: &str, endpoints: &[PermittedEndpoint]) -> io::Result<()> {
+    apply(&permits(tun_if, endpoints))
         .map_err(|e| io::Error::other(format!("installing kill switch via netlink: {e}")))
 }
 
 /// Build the `inet oxide-ks` table + `drop`-policy output chain + one accept rule per permit,
-/// and send it as one netlink transaction.
+/// and send it as one netlink transaction. The first add makes the delete valid when there is no
+/// table; the delete then removes the old rules in the same transaction.
 fn apply(permits: &[Permit]) -> Result<(), Box<dyn std::error::Error>> {
     let mut batch = Batch::new();
 
     let table = Table::new(ProtocolFamily::Inet).with_name(TABLE);
+    batch.add(&table, MsgType::Add);
+    batch.add(&table, MsgType::Del);
     batch.add(&table, MsgType::Add);
 
     // output chain, default drop: only the permits below get through.
@@ -77,9 +93,27 @@ fn apply(permits: &[Permit]) -> Result<(), Box<dyn std::error::Error>> {
     for p in permits {
         let rule = match p {
             Permit::OutInterface(name) => Rule::new(&chain)?.oiface(name)?.accept(),
-            Permit::ServerEndpoint(ip, port) => Rule::new(&chain)?
-                .daddr(*ip)
-                .dport(*port, Protocol::UDP)
+            Permit::Endpoint(PermittedEndpoint { addr, proto }) => {
+                let proto = match proto {
+                    L4::Tcp => Protocol::TCP,
+                    L4::Udp => Protocol::UDP,
+                };
+                Rule::new(&chain)?
+                    .daddr(addr.ip())
+                    .dport(addr.port(), proto)
+                    .accept()
+            }
+            Permit::Icmpv6Type(ty) => Rule::new(&chain)?
+                .with_expr(Meta::new(MetaType::L4Proto))
+                .with_expr(Cmp::new(CmpOp::Eq, [libc::IPPROTO_ICMPV6 as u8]))
+                .with_expr(
+                    Payload::default()
+                        .with_base(NFT_PAYLOAD_TRANSPORT_HEADER)
+                        .with_offset(0u32)
+                        .with_len(1u32)
+                        .with_dreg(Register::Reg1),
+                )
+                .with_expr(Cmp::new(CmpOp::Eq, [*ty]))
                 .accept(),
         };
         batch.add(&rule, MsgType::Add);
@@ -104,25 +138,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permits_lo_tunnel_and_server_only() {
-        let ps = permits("203.0.113.7".parse().unwrap(), 51820, "oxide0");
+    fn permits_only_lo_the_tunnel_and_the_given_endpoints() {
+        let server = PermittedEndpoint::udp("203.0.113.7:51820".parse().unwrap());
+        let control_plane = PermittedEndpoint::tcp("198.51.100.1:443".parse().unwrap());
         assert_eq!(
-            ps,
+            permits("oxide0", &[server, control_plane]),
             vec![
                 Permit::OutInterface("lo".into()),
                 Permit::OutInterface("oxide0".into()),
-                Permit::ServerEndpoint("203.0.113.7".parse().unwrap(), 51820),
+                Permit::Endpoint(server),
+                Permit::Endpoint(control_plane),
             ]
         );
     }
 
     #[test]
-    fn server_permit_carries_the_endpoint_family() {
-        // v4 and v6 endpoints both round-trip through the permit (apply picks ip/ip6 daddr).
-        let v6 = permits("2001:db8::1".parse().unwrap(), 51820, "oxide0");
-        assert!(matches!(
-            v6[2],
-            Permit::ServerEndpoint(IpAddr::V6(_), 51820)
-        ));
+    fn neighbour_discovery_is_permitted_only_for_an_ipv6_endpoint() {
+        let v4 = PermittedEndpoint::udp("203.0.113.7:51820".parse().unwrap());
+        let v6 = PermittedEndpoint::udp("[2001:db8::1]:51820".parse().unwrap());
+        let has_nd = |endpoints: &[PermittedEndpoint]| {
+            permits("oxide0", endpoints)
+                .iter()
+                .any(|p| matches!(p, Permit::Icmpv6Type(_)))
+        };
+        assert!(!has_nd(&[]));
+        assert!(!has_nd(&[v4]));
+        assert!(has_nd(&[v4, v6]));
     }
 }

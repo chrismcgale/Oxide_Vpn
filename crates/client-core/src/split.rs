@@ -5,6 +5,8 @@
 //!
 //!   * **full-tunnel** — a `0.0.0.0/0` / `::/0` peer swings that family's default into the
 //!     tunnel (the existing behaviour), and specific CIDRs for that family are subsumed.
+//!   * **IPv6 block** — a peer with `0.0.0.0/0` but not `::/0` makes the IPv6 default
+//!     unreachable. More specific IPv6 routes (the local link, an exclude) still work.
 //!   * **include** — with no default for a family, each specific `allowed_ips` CIDR (and any
 //!     `split_include`) is routed on-link **via the tunnel device**. This is what previously
 //!     required a manual `ip route add <cidr> dev oxide0`.
@@ -25,6 +27,9 @@ pub struct RoutePlan {
     pub full_tunnel_v4: bool,
     /// Swing the IPv6 default into the tunnel (a `::/0` peer).
     pub full_tunnel_v6: bool,
+    /// Make the IPv6 default unreachable: the tunnel is the IPv4 default but does not carry
+    /// `::/0`, so IPv6 would go around it on a dual-stack host.
+    pub block_v6: bool,
     /// CIDRs to route on-link **via the tunnel device** (include mode / explicit includes).
     pub via_tunnel: Vec<IpNet>,
     /// CIDRs to pin **around** the tunnel via the original default gateway (exclude mode).
@@ -100,6 +105,7 @@ pub fn plan_routes(
     RoutePlan {
         full_tunnel_v4,
         full_tunnel_v6,
+        block_v6: full_tunnel_v4 && !full_tunnel_v6,
         via_tunnel,
         via_gateway,
     }
@@ -121,6 +127,14 @@ mod tests {
         // The specific v4 CIDR is subsumed by the default swing — no extra route.
         assert!(plan.via_tunnel.is_empty());
         assert!(plan.via_gateway.is_empty());
+    }
+
+    #[test]
+    fn an_ipv4_only_full_tunnel_blocks_the_ipv6_default() {
+        assert!(plan_routes(&[net("0.0.0.0/0")], &[], &[]).block_v6);
+        // Nothing to block if the tunnel carries IPv6, or if it is not a full tunnel.
+        assert!(!plan_routes(&[net("0.0.0.0/0"), net("::/0")], &[], &[]).block_v6);
+        assert!(!plan_routes(&[net("10.8.0.0/24")], &[], &[]).block_v6);
     }
 
     #[test]

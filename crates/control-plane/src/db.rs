@@ -12,8 +12,9 @@
 //! All application code goes through [`Db`]'s methods and [`DbRow`]'s getters, so the SQL is
 //! written once (SQLite `?` style) and the schema DDL is the only place that branches.
 //!
-//! No-logs note: we store only what's needed to route — account numbers, device public
-//! keys, and IP assignments. No traffic, no timestamps beyond creation, no PII.
+//! What is stored: account numbers; per device the public key, server, tunnel IP, post-quantum
+//! ciphertext and creation time; per mesh device also its real endpoint. No traffic data. The
+//! SQLite file is not encrypted; its mode is 0600. `THREAT_MODEL.md` has the full list.
 
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -318,6 +319,13 @@ pub async fn connect(database_url: &str) -> Result<Db> {
             // with SQLITE_BUSY — the DB-side uniqueness constraints do the real serialization.
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
+        // The database holds account numbers, server tokens and obfuscation keys. SQLite gives
+        // the `-wal` and `-shm` files the mode of the database file.
+        if !path.contains(":memory:") && !path.contains("mode=memory") {
+            let file = opts.get_filename();
+            oxide_common::secret_file::ensure_private(file)
+                .with_context(|| format!("setting the mode of {}", file.display()))?;
+        }
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(opts)

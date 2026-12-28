@@ -54,9 +54,9 @@ pub struct Config {
 /// Server process-hardening switches.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
 pub struct HardeningConfig {
-    /// Enforced no-logs: install a seccomp filter (after setup, before the packet loop)
-    /// that makes the process **unable to create or write files**, so it cannot log to
-    /// disk even if compromised. Read-only opens and sockets keep working. Pairs best with
+    /// Install a seccomp filter (after setup, before the packet loop) that denies the usual
+    /// calls that create or change a file. It is a deny list with known gaps, so it does not
+    /// contain a compromised process. Read-only opens and sockets keep working. Pairs best with
     /// a fully static config, since it also forbids runtime file writes. See `oxide-seccomp`.
     #[serde(default)]
     pub no_disk_writes: bool,
@@ -89,10 +89,10 @@ pub enum TransportKind {
     Plain,
     /// ChaCha20 keystream obfuscation (anti-DPI), size-bucket padding.
     Obfs,
-    /// QUIC/HTTP-3 mimicry over UDP with an authenticated Initial (and optional
-    /// decoy-forwarding via `decoy_backend`). UDP-native; the preferred stealth transport.
+    /// QUIC-like headers over UDP with an authenticated first packet (and optional
+    /// decoy-forwarding via `decoy_backend`). A QUIC parser can tell that it is not QUIC.
     Quic,
-    /// TLS/HTTPS mimicry over TCP. The fallback for UDP-hostile networks.
+    /// TLS record format over TCP, for networks that block UDP. Not a real TLS session.
     Mimic,
 }
 

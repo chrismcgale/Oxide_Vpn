@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use boringtun::noise::{Tunn, TunnResult};
@@ -189,6 +189,23 @@ pub struct EngineStats {
 /// plane loop on the server uses this to reconcile peers as devices come and go.
 pub struct EngineHandle<T: TunQueue> {
     shared: Arc<Shared<T>>,
+}
+
+/// A handle that does not keep the engine alive.
+///
+/// An [`EngineHandle`] keeps the TUN device open, so a new engine cannot use the same interface
+/// while one exists. A holder that lives longer than one connection, such as a status display,
+/// must use this type.
+pub struct WeakEngineHandle<T: TunQueue> {
+    shared: Weak<Shared<T>>,
+}
+
+impl<T: TunQueue> WeakEngineHandle<T> {
+    /// The statistics, or `None` if the engine is gone.
+    pub fn stats(&self) -> Option<EngineStats> {
+        let shared = self.shared.upgrade()?;
+        Some(EngineHandle { shared }.stats())
+    }
 }
 
 // Hand-written so cloning a handle doesn't require `T: Clone` (it's just an `Arc` bump).
@@ -659,6 +676,12 @@ impl<T: TunQueue> Engine<T> {
 }
 
 impl<T: TunQueue> EngineHandle<T> {
+    pub fn downgrade(&self) -> WeakEngineHandle<T> {
+        WeakEngineHandle {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
+
     /// Add a peer (no-op if its public key is already present).
     pub fn add_peer(&self, params: PeerParams) {
         self.shared.table.write().unwrap().add(params);
@@ -759,9 +782,22 @@ impl<T: TunQueue> EngineHandle<T> {
                 self.remove_peer(&PublicKey(id));
             }
         }
-        let mut table = self.shared.table.write().unwrap();
         for p in desired {
-            table.add(p);
+            // A device that left this server and came back between two polls can have a new
+            // tunnel IP. `add` ignores a known key, so replace the peer or its packets fail
+            // the source check.
+            let moved = self
+                .shared
+                .table
+                .read()
+                .unwrap()
+                .get(&p.public_key.0)
+                .is_some_and(|peer| peer.allowed_ips != p.allowed_ips);
+            if moved {
+                self.replace_peer(p);
+            } else {
+                self.shared.table.write().unwrap().add(p);
+            }
         }
     }
 }

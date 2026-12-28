@@ -559,17 +559,7 @@ async fn register_device_multihop(
         ));
     }
 
-    // The tunnel terminates at the exit, so the device is a peer of the exit (and PQ,
-    // if present, keys to the exit).
-    let mut resp = register_core(
-        &state,
-        &account,
-        &req.public_key,
-        &req.exit_id,
-        req.pq_ciphertext.as_deref(),
-    )
-    .await?;
-
+    // Look up the entry before registration: a bad entry id must not move the device.
     // The entry's public host, on which it relays. Reuse its stored endpoint's host.
     let entry_endpoint = state
         .pool
@@ -581,6 +571,17 @@ async fn register_device_multihop(
         .ok_or_else(|| AppError::NotFound(format!("no such server: {}", req.entry_id)))?;
     let entry_host = host_of(&entry_endpoint);
 
+    // The tunnel terminates at the exit, so the device is a peer of the exit (and PQ,
+    // if present, keys to the exit).
+    let mut resp = register_core(
+        &state,
+        &account,
+        &req.public_key,
+        &req.exit_id,
+        req.pq_ciphertext.as_deref(),
+    )
+    .await?;
+
     // Ensure a relay route entry->exit and learn its listen port.
     let listen_port = ensure_relay(&state, &req.entry_id, &req.exit_id).await?;
 
@@ -589,8 +590,9 @@ async fn register_device_multihop(
     Ok(Json(resp))
 }
 
-/// Core device registration on `server_id`: idempotent by public key, allocates a tunnel
-/// IP, returns the connection details (with the server's own endpoint).
+/// Core device registration on `server_id`: allocates a tunnel IP and returns the connection
+/// details (with the server's own endpoint). A device key is on one server at a time. The call
+/// is idempotent on the same server, and it moves the device when `server_id` is different.
 async fn register_core(
     state: &AppState,
     account: &str,
@@ -632,7 +634,7 @@ async fn register_core(
     // and either returns the winner's row (same device) or allocates the next free IP. This
     // is what lets multiple API nodes share one database.
     for _ in 0..ALLOC_RETRIES {
-        // Idempotent re-registration: same pubkey already registered on this server.
+        // This key already has a row: re-register on the same server, or move to this one.
         if let Some(existing) = state
             .pool
             .fetch_optional(
@@ -644,6 +646,36 @@ async fn register_core(
             let owner = existing.text("account_number");
             if owner != account {
                 return Err(AppError::Conflict("device key already registered".into()));
+            }
+            let current_server = existing.text("server_id");
+            if current_server != server_id {
+                // The device changes servers (failover, a manual change, or single-hop to
+                // multihop). One key has one row, so move the row: the new server learns the
+                // peer on its next poll and the old server drops it. `server_id = ?` in the
+                // WHERE clause makes a concurrent move lose cleanly. The loop then reads the
+                // row again and returns the address that is really stored.
+                let used = used_ips(&state.pool, server_id).await?;
+                let assigned = ip_alloc::allocate(cidr, server_ip, &used)
+                    .ok_or_else(|| AppError::Conflict("server subnet exhausted".into()))?;
+                match state
+                    .pool
+                    .execute(
+                        "UPDATE devices SET server_id = ?, tunnel_ip = ?, pq_ciphertext = ?
+                         WHERE public_key = ? AND server_id = ?",
+                        &[
+                            Val::from(server_id),
+                            Val::from(assigned.to_string()),
+                            Val::from(pq_ciphertext),
+                            Val::from(device_pk.as_str()),
+                            Val::from(current_server),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(()) => continue,
+                    Err(e) if db::is_unique_violation(&e) => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
             // Refresh the stored PQ ciphertext on re-registration. This is what lets a client
             // **rotate its post-quantum PSK** (4B continuous rekey): it re-encapsulates to the

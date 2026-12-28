@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 
 use oxide_client_core::{
-    resolve_mesh, run_supervised, run_tunnel, ConnEvent, ConnectRequest, MeshRequest,
-    ReconnectPolicy,
+    release_kill_switch, resolve_mesh, run_supervised, run_tunnel, ConnEvent, ConnectRequest,
+    MeshRequest, ReconnectPolicy,
 };
 use oxide_common::{keys, Config, SecretKey};
 use oxide_control_client::ControlClient;
@@ -32,7 +32,8 @@ enum Cmd {
     Up {
         #[arg(short, long, default_value = "client.toml")]
         config: PathBuf,
-        /// Block all non-tunnel traffic while connected (prevents leaks on drop).
+        /// Block all non-tunnel traffic. The block stays if the tunnel or this program fails;
+        /// Ctrl-C (or SIGTERM) removes it, and so does `oxide-client unblock`.
         #[arg(long)]
         kill_switch: bool,
     },
@@ -59,10 +60,11 @@ enum Cmd {
         key_file: PathBuf,
         #[arg(long)]
         mtu: Option<u32>,
-        /// Block all non-tunnel traffic while connected.
+        /// Block all non-tunnel traffic, also during a reconnect. The block stays if this
+        /// program fails; Ctrl-C (or SIGTERM) removes it, and so does `oxide-client unblock`.
         #[arg(long)]
         kill_switch: bool,
-        /// Rotate the post-quantum PSK every N seconds for forward secrecy (single-hop + PQ
+        /// Rotate the post-quantum PSK every N seconds (single-hop + PQ
         /// only). Omit to disable. E.g. `--rekey-secs 3600`.
         #[arg(long)]
         rekey_secs: Option<u64>,
@@ -82,6 +84,8 @@ enum Cmd {
         #[arg(long)]
         mtu: Option<u32>,
     },
+    /// Remove the kill switch that a failed or killed client left active.
+    Unblock,
     /// Create a new anonymous account via the control plane and print it.
     Account {
         #[arg(long)]
@@ -139,7 +143,7 @@ async fn main() -> Result<()> {
             run_tunnel(
                 &resolved.iface,
                 resolved.peers,
-                false,
+                None,
                 None, // mesh: no liveness watchdog (a peerless mesh is legitimate)
                 shutdown_signal(),
                 |_| {},
@@ -147,6 +151,7 @@ async fn main() -> Result<()> {
             .await
             .map(|_| ())
         }
+        Cmd::Unblock => release_kill_switch().await,
         Cmd::Account { control_plane } => {
             let number = ControlClient::new(&control_plane).create_account().await?;
             println!("{}", oxide_common::account::format_grouped(&number));
@@ -160,16 +165,16 @@ async fn main() -> Result<()> {
             let cfg =
                 Config::load(&config).with_context(|| format!("loading {}", config.display()))?;
             let peers = cfg.peers.iter().map(PeerParams::from_config).collect();
-            run_tunnel(
+            let result = run_tunnel(
                 &cfg.interface,
                 peers,
-                kill_switch,
-                None, // static config: one server, nothing to fail over to
+                kill_switch.then_some(&[]), // static config: no control plane to permit
+                None,                       // one server, nothing to fail over to
                 shutdown_signal(),
                 |_| {},
             )
-            .await
-            .map(|_| ())
+            .await;
+            finish(result.map(|_| ()), kill_switch).await
         }
         Cmd::Connect {
             control_plane,
@@ -186,6 +191,7 @@ async fn main() -> Result<()> {
         } => {
             let req = ConnectRequest {
                 control_plane,
+                control_plane_addrs: Vec::new(),
                 account,
                 server,
                 exit,
@@ -222,7 +228,7 @@ async fn main() -> Result<()> {
                     new_id_tx.send_modify(|v| *v += 1);
                 }
             });
-            run_supervised(
+            let result = run_supervised(
                 req,
                 kill_switch,
                 ReconnectPolicy::default(),
@@ -241,7 +247,21 @@ async fn main() -> Result<()> {
                     ConnEvent::Stopped => info!("disconnected"),
                 },
             )
-            .await
+            .await;
+            finish(result, kill_switch).await
         }
+    }
+}
+
+/// End a session. A deliberate stop removes the kill switch. After an error the user did not ask
+/// for plaintext traffic, so it stays (if it was active) and the message says how to remove it.
+async fn finish(result: Result<()>, kill_switch: bool) -> Result<()> {
+    match result {
+        Ok(()) if kill_switch => release_kill_switch().await,
+        Err(e) if kill_switch => {
+            warn!("if the kill switch was active, it still is; `oxide-client unblock` removes it");
+            Err(e)
+        }
+        other => other,
     }
 }

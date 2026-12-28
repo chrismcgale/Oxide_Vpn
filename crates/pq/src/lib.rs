@@ -3,9 +3,8 @@
 //! WireGuard's key exchange is x25519, which a large quantum computer could break. This
 //! crate adds a *second*, quantum-resistant secret and feeds it into WireGuard's
 //! **preshared-key** slot. It is strictly **additive/hybrid**: the session is protected
-//! by x25519 AND the ML-KEM secret, so this can only strengthen security — even if the
-//! (not-yet-audited) ML-KEM implementation were flawed, the classical WireGuard security
-//! still holds.
+//! by x25519 AND the ML-KEM secret, so a flaw in the ML-KEM implementation leaves the classical
+//! WireGuard security.
 //!
 //! Flow (mapped onto our control plane):
 //!   * A server has an ML-KEM keypair; it publishes its public (encapsulation) key.
@@ -14,6 +13,12 @@
 //!     to the server (via the control plane, at registration).
 //!   * The server `decapsulate`s the ciphertext with its private key, recovering the
 //!     same 32-byte secret, and sets it as that peer's PSK.
+//!
+//! **Limits.** The server key is static. A person who gets the server's seed and the stored
+//! ciphertexts can compute every PSK, so PSK rotation gives no post-quantum forward secrecy
+//! against that person. The control plane distributes the server's key: a malicious control plane
+//! can replace it or leave it out, and the client connects without a warning. The crate `ml-kem`
+//! has no independent audit that we know of.
 //!
 //! ML-KEM-768 (NIST security category 3). The private key is stored/transported as its
 //! 64-byte seed; public keys and ciphertexts are ~1184 / ~1088 bytes.

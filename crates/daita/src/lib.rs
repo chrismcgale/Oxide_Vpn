@@ -1,7 +1,7 @@
 //! DAITA — Defence Against AI-guided Traffic Analysis (v1).
 //!
 //! The obfuscation layer ([`oxide_obfs`]) already normalizes the *size* of each datagram
-//! into a few buckets. DAITA closes the two remaining traffic-analysis dimensions:
+//! into a few buckets. DAITA also shapes the rate:
 //!
 //!   * **constant rate** — the sender emits exactly one **cell** every fixed slot, whether
 //!     or not it has real data. A passive/ML observer (and even our own multihop entry)
@@ -9,6 +9,10 @@
 //!   * **constant size + cover** — every cell is padded to one fixed `cell_size`, and idle
 //!     slots are filled with **cover** cells that are indistinguishable on the wire but
 //!     recognized and dropped by the peer *before* boringtun ever sees them.
+//!
+//! No test measures this against a traffic classifier, so we make no claim about one. The
+//! constant-rate machine hides when data flows. An observer still sees that the tunnel is up, its
+//! endpoints and its duration. The adaptive machine also shows when the tunnel is idle.
 //!
 //! ## Cell format (the plaintext handed to the obfs layer)
 //! ```text

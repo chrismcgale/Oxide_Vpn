@@ -1715,6 +1715,8 @@ dependencies = [
  "clap",
  "oxide-client-core",
  "oxide-common",
+ "oxide-control-client",
+ "oxide-control-plane",
  "oxide-net",
  "oxide-wg-core",
  "serde_json",
@@ -1761,6 +1763,7 @@ dependencies = [
  "ipnet",
  "oxide-common",
  "oxide-control-client",
+ "oxide-control-plane",
  "oxide-net",
  "oxide-pq",
  "oxide-wg-core",
@@ -1791,6 +1794,7 @@ dependencies = [
  "oxide-common",
  "reqwest",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 

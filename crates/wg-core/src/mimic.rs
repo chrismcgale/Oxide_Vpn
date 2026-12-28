@@ -1,4 +1,4 @@
-//! TLS-mimicry transport: carry the tunnel inside a flow that looks like HTTPS.
+//! TLS-mimicry transport: carry the tunnel in TLS-format records over TCP.
 //!
 //! Presents the same datagram `send_to`/`recv_from` interface the engine expects, but
 //! over TCP with a mimicked TLS 1.3 handshake ([`oxide_mimicry`]) and each datagram

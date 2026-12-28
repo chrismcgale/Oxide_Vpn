@@ -1,25 +1,23 @@
-//! QUIC (HTTP/3) mimicry — make the tunnel look like a QUIC connection.
+//! QUIC-like framing: QUIC header formats on UDP, with a first packet that is authenticated.
 //!
-//! Unlike the TLS mimicry, QUIC is UDP-based, so this needs no TCP and avoids the
-//! TCP-over-TCP penalty — and QUIC/HTTP/3 is now a large fraction of web traffic, so the
-//! flow blends in. A censor sees: a **long-header Initial** packet (QUIC v1, connection
-//! IDs, a token, an embedded TLS ClientHello with SNI, padded to 1200 bytes like a real
-//! Initial), followed by **short-header** 1-RTT packets — i.e. a browser opening an
-//! HTTP/3 site.
+//! This needs no TCP, so it avoids TCP over TCP. The first packet has the long-header **Initial**
+//! layout (QUIC v1, connection IDs, a token, a TLS ClientHello with an SNI, at least 1200 bytes).
+//! The packets after it have the short-header layout. It is for a filter that checks only header
+//! bytes.
 //!
-//! **Active-probe resistance.** Passive mimicry (looking like QUIC) defeats a censor that
-//! only *fingerprints* traffic. A stronger censor *actively probes*: it replays a captured
-//! first packet, or sends its own QUIC-looking Initial, and watches whether the endpoint
-//! answers differently from a random UDP port — if so, it has found a circumvention
-//! server. To defeat that, the Initial is **authenticated**: its token carries a fresh
-//! timestamp + random nonce and a keyed BLAKE2 MAC over the QUIC version, both connection
-//! IDs, the timestamp and the nonce. The server ([`verify_initial`]) drops — in total
-//! silence, exactly as it would a random datagram — any Initial whose MAC doesn't verify
-//! (a **forged** probe, since the prober lacks the key), whose timestamp is outside the
-//! window (a **stale** replay), or whose nonce it has already seen (a **replayed** probe,
-//! via the caller's replay cache). So forged/stale/replayed probes get no response and the
-//! port looks dead. The MAC and window are the transport authenticator; the real payload
-//! security is still the WireGuard AEAD (+ obfs) inside.
+//! **A QUIC parser can tell that this is not QUIC.** RFC 9001 lets every observer derive the
+//! Initial keys from the connection ID. Our Length field is 0, the payload does not decrypt, and
+//! the ClientHello is in clear text. Each short-header packet has a new connection ID, but a real
+//! connection keeps its ID. So this mode does not look like HTTP/3 to a tool that decodes QUIC.
+//! The names `quic` and `quic_mimic` are historical.
+//!
+//! **Active probes.** The token in the Initial has a timestamp, a random nonce, and a keyed BLAKE2
+//! MAC over the QUIC version, both connection IDs, the timestamp and the nonce.
+//! [`verify_initial`] rejects a forged Initial (bad MAC), a stale one (timestamp outside the
+//! window) and a replayed one (known nonce, through the caller's replay cache). The server then
+//! sends no answer, or gives the flow to a decoy backend if one is set. All clients of a server
+//! share the key, and the control plane gives it to each account. So a prober with an account can
+//! make a valid Initial. The MAC protects the transport only; the WireGuard AEAD protects the data.
 
 use blake2::digest::{consts::U16, Mac};
 use blake2::Blake2sMac;
@@ -40,8 +38,8 @@ pub const SNI: &str = "www.cloudflare.com";
 pub const NONCE_LEN: usize = 16;
 /// Keyed-MAC tag length carried in the token.
 const TAG_LEN: usize = 16;
-/// Token layout: timestamp(8 BE) ‖ nonce(16) ‖ tag(16). A ~40-byte opaque token is
-/// indistinguishable from a real QUIC address-validation token.
+/// Token layout: timestamp(8 BE) ‖ nonce(16) ‖ tag(16). QUIC tokens are opaque to an observer,
+/// but the leading timestamp is in clear text.
 const TS_LEN: usize = 8;
 const TOKEN_LEN: usize = TS_LEN + NONCE_LEN + TAG_LEN;
 /// How far an Initial's timestamp may be from the server's clock, in seconds. Bounds the
