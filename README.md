@@ -51,16 +51,19 @@ One run for each panel, in network namespaces.*
 
 ### Performance
 
-`scripts/netns-bench.sh` measures one TCP stream through the tunnel (release build,
-Intel Core Ultra 9 285H, network namespaces on one host, one 5-second run):
+`scripts/netns-bench.sh` measures one TCP stream through the tunnel. The table gives the median and
+the range of five 5-second runs. The conditions: a release build on 8 performance and efficiency
+cores of an Intel Core Ultra 9 285H, Linux 7.3.9, two network namespaces on one host, and a Python
+sender. Thus the numbers compare the transports. They do not predict the speed of a real network.
 
-| Transport | Throughput | RTT |
-|-----------|-----------:|----:|
-| No VPN (veth only) | 90 Gbit/s | 0.04 ms |
-| `plain` (standard WireGuard) | 1.57 Gbit/s | 0.29 ms |
-| `obfs` (obfuscated UDP) | 1.21 Gbit/s | 0.30 ms |
-| `quic` (QUIC-like headers) | 1.09 Gbit/s | 0.24 ms |
-| `daita` (constant-rate cells) | 1.8 Mbit/s | 8.3 ms |
+| Transport | Throughput, median | Range | RTT |
+|-----------|-------------------:|------:|----:|
+| No VPN (veth only) | 93 Gbit/s | 88 to 94 | 0.04 ms |
+| Linux kernel WireGuard, for comparison | 4.6 Gbit/s | 1.9 to 4.7 | 0.52 ms |
+| `plain` (standard WireGuard) | 2.9 Gbit/s | 2.9 to 3.1 | 0.39 ms |
+| `obfs` (obfuscated UDP) | 2.4 Gbit/s | 2.3 to 2.4 | 0.40 ms |
+| `quic` (QUIC-like headers) | 1.9 Gbit/s | 1.7 to 1.9 | 0.44 ms |
+| `daita` (constant-rate cells) | 2.2 Mbit/s | 2.2 to 2.2 | 7.5 ms |
 
 ![Size and time of each packet on the wire, for five cases with the same traffic](docs/figures/wire_time.svg)
 
