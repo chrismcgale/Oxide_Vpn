@@ -4,9 +4,14 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use oxide_common::account::is_valid_account_number;
+use oxide_common::api::{AdminAddServerRequest, MeshRegisterRequest, RegisterDeviceRequest};
 use oxide_common::keys::{generate_secret, public_from_secret};
+use oxide_common::PublicKey;
 use oxide_control_client::ControlClient;
-use oxide_control_plane::{add_server, app, db, serve, AppState, NewServer};
+use oxide_control_plane::{
+    add_server, app, check_servers, db, purge_idle_devices, serve, AppState, Limits, NewServer,
+    DEVICE_IDLE_SECS,
+};
 
 /// A heartbeat carrying just load + bandwidth (DAITA/demux counters default to 0).
 fn hb(active_peers: u32, tx_bytes: u64, rx_bytes: u64) -> oxide_common::api::HeartbeatRequest {
@@ -290,8 +295,8 @@ async fn metrics_report_counts_and_load() {
             city: None,
             capacity: 250,
             dns: None,
-            obfuscation_key: Some("b2Jmcw=="),
-            pq_public_key: Some("cGtwcQ=="),
+            obfuscation_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            pq_public_key: Some(&pq_key()),
             transport: Some("quic"),
             daita: true,
         },
@@ -499,7 +504,7 @@ async fn admin_provisioning_endpoint() {
         city: None,
         capacity: 50,
         dns: Some("10.8.0.1".into()),
-        obfuscation_key: None,
+        obfuscation_key: Some(generate_secret().to_base64()),
         pq_public_key: None,
         transport: Some("quic".into()),
         daita: true,
@@ -711,9 +716,10 @@ async fn admin_read_endpoints_and_byte_accounting() {
     // and assert the admin fleet view + overview reflect reset-safe totals and feature adoption.
     let pool = db::connect(&temp_db_path()).await.unwrap();
     let mut tokens = std::collections::HashMap::new();
+    let (pq, key) = (pq_key(), generate_secret().to_base64());
     for (id, transport, daita, pq, obfs) in [
-        ("s-quic", Some("quic"), true, Some("cGtwcQ=="), None),
-        ("s-plain", None, false, None, Some("b2Jmcw==")),
+        ("s-quic", Some("quic"), true, Some(&*pq), Some(&*key)),
+        ("s-plain", None, false, None, None),
     ] {
         let pubk = public_from_secret(&generate_secret()).to_base64();
         let t = add_server(
@@ -790,13 +796,13 @@ async fn admin_read_endpoints_and_byte_accounting() {
     assert_eq!(quic.decoy_forwards, 3);
     assert!(quic.daita);
     assert!(quic.post_quantum);
-    assert!(!quic.stealth);
+    assert!(quic.stealth); // has an obfuscation key
     assert!(quic.healthy);
     assert!(quic.last_heartbeat_secs.is_some());
 
     let plain = servers.iter().find(|s| s.id == "s-plain").unwrap();
     assert_eq!(plain.tx_bytes_total, 700);
-    assert!(plain.stealth); // has an obfuscation key
+    assert!(!plain.stealth);
     assert!(!plain.post_quantum);
     assert_eq!(plain.transport, None);
 
@@ -832,7 +838,7 @@ async fn reregistration_updates_pq_ciphertext_for_rekey() {
             capacity: 0,
             dns: None,
             obfuscation_key: None,
-            pq_public_key: Some("cGtwcQ=="),
+            pq_public_key: Some(&pq_key()),
             transport: None,
             daita: false,
         },
@@ -1021,4 +1027,396 @@ async fn concurrent_moves_get_distinct_ips() {
     }
     assert!(cc.fetch_peers("a", &token_a).await.unwrap().is_empty());
     assert_eq!(cc.fetch_peers("b", &token_b).await.unwrap().len(), 12);
+}
+
+/// One person must not be able to use all the addresses of a server.
+#[tokio::test]
+async fn an_account_has_a_maximum_number_of_devices() {
+    let (cc, _) = three_servers().await;
+    let account = cc.create_account().await.unwrap();
+    let key = || public_from_secret(&generate_secret());
+
+    let mut devices = Vec::new();
+    let refused = loop {
+        let device = key();
+        match cc.register_device(&account, device, "a", None).await {
+            Ok(_) => devices.push(device),
+            Err(e) => break e,
+        }
+        assert!(devices.len() < 253, "one account used all the addresses");
+    };
+    assert_eq!(devices.len(), Limits::default().devices as usize);
+    assert!(refused.to_string().contains("409"), "{refused}");
+
+    // A known device can still register and move, and other accounts are not affected.
+    cc.register_device(&account, devices[0], "b", None)
+        .await
+        .unwrap();
+    let other = cc.create_account().await.unwrap();
+    cc.register_device(&other, key(), "a", None).await.unwrap();
+
+    // Another account cannot remove the device. The owner can, and then has room for a new one.
+    assert_eq!(
+        cc.remove_devices(&other, Some(devices[1])).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        cc.remove_devices(&account, Some(devices[1])).await.unwrap(),
+        1
+    );
+    cc.register_device(&account, key(), "a", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        cc.remove_devices(&account, None).await.unwrap(),
+        u64::from(Limits::default().devices)
+    );
+
+    for _ in 0..Limits::default().mesh_devices {
+        cc.mesh_register(&account, key(), "192.0.2.1:51820")
+            .await
+            .unwrap();
+    }
+    let refused = cc.mesh_register(&account, key(), "192.0.2.1:51820").await;
+    assert!(refused.unwrap_err().to_string().contains("409"));
+}
+
+#[tokio::test]
+async fn an_idle_device_goes_away_and_a_renewed_device_stays() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let server_key = public_from_secret(&generate_secret()).to_base64();
+    let token = add_server(&pool, plain_server("a", &server_key, "10.1.0.0/24"))
+        .await
+        .unwrap();
+    let url = serve_state(AppState::new(pool.clone())).await;
+    let cc = ControlClient::new(&url);
+    let account = cc.create_account().await.unwrap();
+    let [idle, renewed] = [(); 2].map(|()| public_from_secret(&generate_secret()));
+    for device in [idle, renewed] {
+        cc.register_device(&account, device, "a", Some("cipher"))
+            .await
+            .unwrap();
+        cc.mesh_register(&account, device, "192.0.2.1:51820")
+            .await
+            .unwrap();
+    }
+
+    let now = db::now_unix();
+    assert_eq!(purge_idle_devices(&pool, now).await.unwrap(), 0);
+    // Both devices were last used 31 days ago. One of them then renews.
+    for table in ["devices", "mesh_devices"] {
+        let old = db::Val::from(now - DEVICE_IDLE_SECS - 24 * 3600);
+        pool.execute(&format!("UPDATE {table} SET last_seen = ?"), &[old])
+            .await
+            .unwrap();
+    }
+    cc.renew_device(&account, renewed).await.unwrap();
+    assert_eq!(purge_idle_devices(&pool, now).await.unwrap(), 2);
+
+    let peers = cc.fetch_peers("a", &token).await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].public_key, renewed);
+    assert_eq!(peers[0].pq_ciphertext.as_deref(), Some("cipher"));
+    let gone = cc.renew_device(&account, idle).await.unwrap_err();
+    assert!(gone.to_string().contains("404"), "{gone}");
+
+    // The database keeps the day of the last use, not the time.
+    let seen = pool
+        .scalar_i64("SELECT last_seen FROM devices", &[])
+        .await
+        .unwrap();
+    assert_eq!(seen % (24 * 3600), 0);
+}
+
+/// A database from a version with no `last_seen`: its devices are not idle at the first start.
+#[tokio::test]
+async fn an_upgrade_does_not_remove_devices() {
+    let path = temp_db_path();
+    let pool = db::connect(&path).await.unwrap();
+    for sql in [
+        "INSERT INTO accounts (number, created_at) VALUES ('1', 1)",
+        "INSERT INTO mesh_devices (account_number, public_key, mesh_ip, endpoint, created_at)
+         VALUES ('1', 'k', '100.64.0.1', '192.0.2.1:1', 1)",
+        "ALTER TABLE mesh_devices DROP COLUMN last_seen",
+    ] {
+        pool.execute(sql, &[]).await.unwrap();
+    }
+    let pool = db::connect(&path).await.unwrap();
+    assert_eq!(purge_idle_devices(&pool, db::now_unix()).await.unwrap(), 0);
+    let later = db::now_unix() + DEVICE_IDLE_SECS + 2 * 24 * 3600;
+    assert_eq!(purge_idle_devices(&pool, later).await.unwrap(), 1);
+}
+
+/// All requests come through one proxy, as with the recommended TLS proxy.
+#[tokio::test]
+async fn servers_and_clients_do_not_share_one_rate_limit() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let server_key = public_from_secret(&generate_secret()).to_base64();
+    let token = add_server(&pool, plain_server("a", &server_key, "10.1.0.0/24"))
+        .await
+        .unwrap();
+    let state = AppState::new(pool).with_trusted_proxies(vec!["127.0.0.1/32".parse().unwrap()]);
+    let url = serve_state(state).await;
+    let http = reqwest::Client::new();
+    let get = |client: &'static str| {
+        let request = http
+            .get(format!("{url}/version"))
+            .header("x-forwarded-for", format!("192.0.2.200, {client}"));
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+
+    let mut last = 200;
+    for _ in 0..100 {
+        last = get("203.0.113.1").await;
+    }
+    assert_eq!(last, 429, "one client has a limit");
+    assert_eq!(
+        get("203.0.113.2").await,
+        200,
+        "another client is not affected"
+    );
+
+    // No `X-Forwarded-For`: a server on the same host. Its requests have no limit.
+    let cc = ControlClient::new(&url);
+    for _ in 0..100 {
+        cc.fetch_peers("a", &token).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_address_cannot_make_many_accounts() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let cc = ControlClient::new(&serve_state(AppState::new(pool)).await);
+    for _ in 0..Limits::default().accounts_per_hour {
+        cc.create_account().await.unwrap();
+    }
+    let refused = cc.create_account().await.unwrap_err();
+    assert!(refused.to_string().contains("429"), "{refused}");
+}
+
+/// With more accounts, one address must still not be able to use all the addresses of a server.
+#[tokio::test]
+async fn one_address_cannot_make_many_devices() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let server_key = public_from_secret(&generate_secret()).to_base64();
+    add_server(&pool, plain_server("a", &server_key, "10.1.0.0/24"))
+        .await
+        .unwrap();
+    let limits = Limits {
+        devices: 4,
+        new_devices_per_day: 10,
+        ..Limits::default()
+    };
+    let state = AppState::new(pool)
+        .with_limits(limits)
+        .with_trusted_proxies(vec!["127.0.0.1/32".parse().unwrap()]);
+    let url = serve_state(state).await;
+    let http = reqwest::Client::new();
+    let register = |account: String, mesh: bool, public_key: PublicKey, client: &'static str| {
+        let request = if mesh {
+            let endpoint = "192.0.2.1:51820".into();
+            http.post(format!("{url}/v1/mesh/register"))
+                .json(&MeshRegisterRequest {
+                    public_key,
+                    endpoint,
+                })
+        } else {
+            http.post(format!("{url}/v1/devices"))
+                .json(&RegisterDeviceRequest {
+                    public_key,
+                    server_id: "a".into(),
+                    pq_ciphertext: None,
+                })
+        };
+        let request = request
+            .bearer_auth(account)
+            .header("x-forwarded-for", client);
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    let new_key = || public_from_secret(&generate_secret());
+    let cc = ControlClient::new(&url);
+    let accounts = [
+        cc.create_account().await.unwrap(),
+        cc.create_account().await.unwrap(),
+        cc.create_account().await.unwrap(),
+    ];
+    let first = new_key();
+    for i in 0..10 {
+        let key = if i == 0 { first } else { new_key() };
+        let account = accounts[i / 4].clone();
+        assert_eq!(register(account, i > 7, key, "203.0.113.1").await, 200);
+    }
+    let last = || accounts[2].clone();
+    for mesh in [false, true] {
+        assert_eq!(register(last(), mesh, new_key(), "203.0.113.1").await, 429);
+        assert_eq!(register(last(), mesh, new_key(), "203.0.113.2").await, 200);
+    }
+    // A known device can register again.
+    let known = register(accounts[0].clone(), false, first, "203.0.113.1");
+    assert_eq!(known.await, 200);
+}
+
+/// A caller with no correct token must not cost a database request each time. This must not stop
+/// a server behind the same proxy.
+#[tokio::test]
+async fn the_server_api_limits_the_requests_that_fail() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let key = public_from_secret(&generate_secret()).to_base64();
+    let token = add_server(&pool, plain_server("a", &key, "10.1.0.0/24"))
+        .await
+        .unwrap();
+    let url = serve_state(AppState::new(pool)).await;
+    let cc = ControlClient::new(&url);
+    cc.fetch_peers("a", &token).await.unwrap();
+
+    let http = reqwest::Client::new();
+    // A heartbeat with no body gets its error before the token check, and must not make its token
+    // correct.
+    for i in 0..100 {
+        let answer = http
+            .post(format!("{url}/v1/internal/servers/a/heartbeat"))
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_client_error());
+        assert_eq!(answer.status() == 429, i >= 60, "request {i}");
+    }
+    let refused = cc.fetch_peers("a", "wrong").await.unwrap_err();
+    assert!(refused.to_string().contains("429"), "{refused}");
+    for _ in 0..100 {
+        cc.fetch_peers("a", &token).await.unwrap();
+    }
+}
+
+fn plain_server<'a>(id: &'a str, public_key: &'a str, cidr: &str) -> NewServer<'a> {
+    NewServer {
+        id,
+        public_key,
+        endpoint: "203.0.113.1:51820",
+        cidr: cidr.parse().unwrap(),
+        country: None,
+        city: None,
+        capacity: 0,
+        dns: None,
+        obfuscation_key: None,
+        pq_public_key: None,
+        transport: None,
+        daita: false,
+    }
+}
+
+async fn serve_state(state: AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { serve(listener, state).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// The base64 text of 1184 zero bytes, the size of a post-quantum public key.
+fn pq_key() -> String {
+    format!("{}=", "A".repeat(1579))
+}
+
+/// A bad server must not get into the database, because each client gets the list.
+#[tokio::test]
+async fn a_bad_server_is_refused() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let state = AppState::new(pool).with_admin_token(Some("admin".into()));
+    let cc = ControlClient::new(&serve_state(state).await);
+    let key = public_from_secret(&generate_secret()).to_base64();
+    let good = AdminAddServerRequest {
+        id: "ca-1".into(),
+        public_key: key.clone(),
+        endpoint: "[2001:db8::1]:51820".into(),
+        cidr: "10.8.0.0/24".into(),
+        country: None,
+        city: None,
+        capacity: 0,
+        dns: None,
+        obfuscation_key: None,
+        pq_public_key: None,
+        transport: None,
+        daita: false,
+    };
+    type Change = fn(&mut AdminAddServerRequest);
+    let changes: [(&str, Change); 15] = [
+        ("empty id", |s| s.id = String::new()),
+        ("quote in id", |s| s.id = "a\"b".into()),
+        ("key", |s| s.public_key = "notakey".into()),
+        ("name", |s| s.endpoint = "vpn.example.com:51820".into()),
+        ("no port", |s| s.endpoint = "203.0.113.1".into()),
+        ("port 0", |s| s.endpoint = "203.0.113.1:0".into()),
+        ("subnet", |s| s.cidr = "10.8.0.0/31".into()),
+        ("dns", |s| s.dns = Some("dns.example.com".into())),
+        ("dns at the endpoint", |s| {
+            s.dns = Some("2001:db8::1".into())
+        }),
+        ("obfuscation key", |s| s.obfuscation_key = Some("x".into())),
+        ("pq key", |s| s.pq_public_key = Some("cGtwcQ==".into())),
+        ("transport", |s| s.transport = Some("tls".into())),
+        ("no stealth key", |s| s.transport = Some("quic".into())),
+        ("DAITA with plain", |s| s.daita = true),
+        ("newline in city", |s| s.city = Some("a\nb".into())),
+    ];
+    for (what, change) in changes {
+        let mut bad = good.clone();
+        change(&mut bad);
+        let refused = cc.admin_add_server("admin", &bad).await;
+        let refused = refused.expect_err(what).to_string();
+        assert!(refused.contains("400"), "{what}: {refused}");
+    }
+    cc.admin_add_server("admin", &good).await.unwrap();
+}
+
+/// An operator must know about old rows that a client cannot use, and about a missing resolver.
+#[tokio::test]
+async fn the_control_plane_warns_about_old_servers() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let key = public_from_secret(&generate_secret()).to_base64();
+    for id in ["bad-dns", "good", "name", "no-dns"] {
+        let mut server = plain_server(id, &key, "10.1.0.0/24");
+        server.dns = (id != "no-dns").then_some("10.1.0.1");
+        add_server(&pool, server).await.unwrap();
+    }
+    for sql in [
+        "UPDATE servers SET dns = 'resolver.example' WHERE id = 'bad-dns'",
+        "UPDATE servers SET endpoint = 'vpn.example:51820' WHERE id = 'name'",
+    ] {
+        pool.execute(sql, &[]).await.unwrap();
+    }
+    let warnings = check_servers(&pool).await.unwrap();
+    let expected = [
+        ("bad-dns", "bad dns resolver.example"),
+        ("name", "bad endpoint vpn.example:51820"),
+        ("no-dns", "Run a DNS resolver"),
+    ];
+    assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+    for ((id, problem), (expected_id, text)) in warnings.iter().zip(expected) {
+        assert_eq!(id, expected_id);
+        assert!(problem.contains(text), "{problem}");
+    }
+}
+
+/// A bad row from an older version must not stop the clients of the other servers.
+#[tokio::test]
+async fn a_bad_row_does_not_hide_the_other_servers() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let key = public_from_secret(&generate_secret()).to_base64();
+    for id in ["bad", "good"] {
+        add_server(&pool, plain_server(id, &key, "10.1.0.0/24"))
+            .await
+            .unwrap();
+    }
+    pool.execute(
+        "UPDATE servers SET public_key = 'notakey' WHERE id = 'bad'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let cc = ControlClient::new(&serve_state(AppState::new(pool)).await);
+    let account = cc.create_account().await.unwrap();
+    let servers = cc.list_servers(&account).await.unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].id, "good");
 }

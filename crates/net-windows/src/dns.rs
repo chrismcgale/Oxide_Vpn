@@ -32,3 +32,8 @@ pub fn set_dns(_iface: &str, _servers: &[IpAddr]) -> io::Result<DnsGuard> {
 /// Restore the resolver state captured in `guard`. A no-op since `set_dns` never installed
 /// anything — safe to call in teardown paths unconditionally.
 pub fn restore(_guard: DnsGuard) {}
+
+/// Restore the configuration of a crashed client. Not implemented on this platform.
+pub fn recover() -> io::Result<()> {
+    Ok(())
+}

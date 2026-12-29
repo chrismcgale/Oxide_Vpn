@@ -15,10 +15,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures::TryStreamExt;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use rtnetlink::packet_route::route::{RouteMessage, RouteScope, RouteType};
+use rtnetlink::packet_route::route::{RouteMessage, RouteProtocol, RouteScope, RouteType};
 use rtnetlink::{new_connection, Handle, LinkUnspec, RouteMessageBuilder};
 
 use crate::cmd::output;
+
+/// The protocol number of the routes that outlive the tunnel interface. `ip route` shows it as
+/// `proto 79`. It has no official meaning, so a route with it is ours.
+const OWN_PROTOCOL: RouteProtocol = RouteProtocol::Other(79);
 
 /// Map an rtnetlink error to an `io::Error`, **preserving the kernel errno** for netlink
 /// error messages so callers can match on `ErrorKind` — e.g. tolerate `AlreadyExists`
@@ -102,6 +106,38 @@ impl Netlink {
             .map_err(to_io)
     }
 
+    /// Remove the routes that a crashed client left: those with our protocol number that do not
+    /// belong to a tunnel interface. Call it when no other client runs.
+    pub async fn remove_own_routes(&self) -> io::Result<()> {
+        for all in [
+            RouteMessageBuilder::<Ipv4Addr>::new().build(),
+            RouteMessageBuilder::<Ipv6Addr>::new().build(),
+        ] {
+            let mut routes = self.handle.route().get(all).execute();
+            let mut own = Vec::new();
+            while let Some(route) = routes.try_next().await.map_err(to_io)? {
+                if route.header.protocol == OWN_PROTOCOL {
+                    own.push(route);
+                }
+            }
+            for route in own {
+                match self
+                    .handle
+                    .route()
+                    .del(route)
+                    .execute()
+                    .await
+                    .map_err(to_io)
+                {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {} // already gone
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Add a `/32` or `/128` host route to `host` via `gateway` out `index`. Pins the
     /// VPN server's endpoint through the original gateway before the default route is
     /// swung into the tunnel (so the tunnel's own UDP doesn't recurse into itself).
@@ -176,8 +212,8 @@ impl Netlink {
     ///
     /// The routes are `unreachable`, not routes into the tunnel: an application gets an error at
     /// once and tries IPv4, instead of a wait for a timeout. They are not attached to the tunnel
-    /// interface, so [`Self::unblock_v6_default`] must remove them. After a crash they stay, and
-    /// the next connection finds and then removes them. Does nothing on a host without IPv6.
+    /// interface, so [`Self::unblock_v6_default`] must remove them. After a crash they stay
+    /// until [`Self::remove_own_routes`]. Does nothing on a host without IPv6.
     pub async fn block_v6_default(&self) -> io::Result<()> {
         if !std::path::Path::new("/proc/net/if_inet6").exists() {
             return Ok(());
@@ -225,6 +261,7 @@ fn unreachable_v6_halves() -> impl Iterator<Item = RouteMessage> {
         RouteMessageBuilder::<Ipv6Addr>::new()
             .destination_prefix(net.addr(), net.prefix_len())
             .kind(RouteType::Unreachable)
+            .protocol(OWN_PROTOCOL)
             .build()
     })
 }
@@ -292,11 +329,13 @@ fn net_route_via(dst: IpNet, gateway: IpAddr, oif: u32) -> io::Result<RouteMessa
         (IpNet::V4(d), IpAddr::V4(g)) => Ok(RouteMessageBuilder::<Ipv4Addr>::new()
             .destination_prefix(d.addr(), d.prefix_len())
             .gateway(g)
+            .protocol(OWN_PROTOCOL)
             .output_interface(oif)
             .build()),
         (IpNet::V6(d), IpAddr::V6(g)) => Ok(RouteMessageBuilder::<Ipv6Addr>::new()
             .destination_prefix(d.addr(), d.prefix_len())
             .gateway(g)
+            .protocol(OWN_PROTOCOL)
             .output_interface(oif)
             .build()),
         _ => Err(io::Error::new(

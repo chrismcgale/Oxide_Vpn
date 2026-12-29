@@ -53,8 +53,8 @@ ip -n "$CP"  link set veth-cp up
 ip -n "$CLI" route add default via 10.70.0.1   # a gateway to pin the endpoint against
 
 echo "== control plane (in oxide-cp), + a 'ghost' server with an unreachable endpoint =="
-# Register the ghost with NO --dns so the client doesn't touch /etc/resolv.conf (a namespace
-# shares the host's mount). Its endpoint 10.99.99.99 is a black hole → connects never complete.
+# The client uses --keep-system-dns, because a namespace shares the host's /etc/resolv.conf. The
+# ghost's endpoint 10.99.99.99 is a black hole → connects never complete.
 GKEY=$("$SERVERD" genkey | "$SERVERD" pubkey)
 ip netns exec "$CP" "$CP_BIN" --db "$DB" add-server \
     --id ghost --public-key "$GKEY" --endpoint 10.99.99.99:51820 --cidr 10.8.0.0/24 >/dev/null
@@ -68,7 +68,7 @@ echo "  account: ${ACCT:0:4}…"
 
 echo "== connect (always-on) — this will keep retrying the dead 'ghost' for ${RUN_SECS}s =="
 ip netns exec "$CLI" env RUST_LOG=info "$CLIENT" connect \
-    --control-plane "$CPURL" --account "$ACCT" --server ghost >"$DIR/cli.log" 2>&1 &
+    --control-plane "$CPURL" --account "$ACCT" --server ghost --keep-system-dns >"$DIR/cli.log" 2>&1 &
 CLI_PID=$!
 # Wait up to RUN_SECS, but stop early if the always-on client dies (that's itself a finding).
 EARLY_EXIT=0

@@ -11,10 +11,10 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 
 use oxide_client_core::{
-    release_kill_switch, resolve_mesh, run_supervised, run_tunnel, ConnEvent, ConnectRequest,
-    MeshRequest, ReconnectPolicy,
+    keep_registered, recover_from_crash, release_kill_switch, resolve_mesh, run_supervised,
+    run_tunnel, ConnEvent, ConnectRequest, MeshRequest, ReconnectPolicy, RENEW_INTERVAL,
 };
-use oxide_common::{keys, Config, SecretKey};
+use oxide_common::{keys, Config, InterfaceConfig, SecretKey};
 use oxide_control_client::ControlClient;
 use oxide_net::shutdown_signal;
 use oxide_wg_core::PeerParams;
@@ -52,18 +52,23 @@ enum Cmd {
         /// Entry server id for multihop (defaults to an auto-selected server != exit).
         #[arg(long)]
         entry: Option<String>,
+        /// Country of the server, or of the entry if there is an --exit.
         #[arg(long)]
         country: Option<String>,
+        /// City of the server, or of the entry if there is an --exit.
         #[arg(long)]
         city: Option<String>,
         #[arg(long, default_value = "device.key")]
         key_file: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_parser = mtu_range())]
         mtu: Option<u32>,
         /// Block all non-tunnel traffic, also during a reconnect. The block stays if this
         /// program fails; Ctrl-C (or SIGTERM) removes it, and so does `oxide-client unblock`.
         #[arg(long)]
         kill_switch: bool,
+        /// Do not change the DNS configuration. The DNS queries can then go around the tunnel.
+        #[arg(long)]
+        keep_system_dns: bool,
         /// Rotate the post-quantum PSK every N seconds (single-hop + PQ
         /// only). Omit to disable. E.g. `--rekey-secs 3600`.
         #[arg(long)]
@@ -81,11 +86,22 @@ enum Cmd {
         endpoint: String,
         #[arg(long, default_value = "device.key")]
         key_file: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_parser = mtu_range())]
         mtu: Option<u32>,
     },
-    /// Remove the kill switch that a failed or killed client left active.
+    /// Remove the kill switch, the routes and the DNS configuration that a killed client left.
     Unblock,
+    /// Remove devices from the account, for example when it has its maximum number. A device that
+    /// is connected registers again by itself.
+    RemoveDevices {
+        #[arg(long)]
+        control_plane: String,
+        #[arg(long)]
+        account: String,
+        /// Remove only the device with this public key (base64). Omit to remove all devices.
+        #[arg(long)]
+        public_key: Option<String>,
+    },
     /// Create a new anonymous account via the control plane and print it.
     Account {
         #[arg(long)]
@@ -95,6 +111,11 @@ enum Cmd {
     Genkey,
     /// Read a private key (base64) on stdin, print its public key, like `wg pubkey`.
     Pubkey,
+}
+
+fn mtu_range() -> clap::builder::RangedI64ValueParser<u32> {
+    let range = i64::from(InterfaceConfig::MIN_MTU)..=i64::from(InterfaceConfig::MAX_MTU);
+    clap::value_parser!(u32).range(range)
 }
 
 #[tokio::main]
@@ -137,21 +158,47 @@ async fn main() -> Result<()> {
                 key_file,
                 mtu,
             };
+            recover_from_crash().await;
             let resolved = resolve_mesh(&req).await?;
             // Mesh is peer-to-peer within your own devices; no kill switch (it carries
             // only mesh traffic, not your default route).
-            run_tunnel(
+            let device = keys::public_from_secret(&resolved.iface.private_key);
+            let tunnel = run_tunnel(
                 &resolved.iface,
                 resolved.peers,
                 None,
                 None, // mesh: no liveness watchdog (a peerless mesh is legitimate)
                 shutdown_signal(),
                 |_| {},
-            )
-            .await
-            .map(|_| ())
+            );
+            let renew = keep_registered(
+                &req.control_plane,
+                &[],
+                &req.account,
+                device,
+                RENEW_INTERVAL,
+            );
+            tokio::select! {
+                r = tunnel => r.map(|_| ()),
+                () = renew => unreachable!("the renewal loop does not end"),
+            }
         }
         Cmd::Unblock => release_kill_switch().await,
+        Cmd::RemoveDevices {
+            control_plane,
+            account,
+            public_key,
+        } => {
+            let key = public_key
+                .map(|k| k.parse())
+                .transpose()
+                .context("invalid --public-key")?;
+            let removed = ControlClient::new(&control_plane)
+                .remove_devices(&account.replace(' ', ""), key)
+                .await?;
+            println!("Removed devices: {removed}");
+            Ok(())
+        }
         Cmd::Account { control_plane } => {
             let number = ControlClient::new(&control_plane).create_account().await?;
             println!("{}", oxide_common::account::format_grouped(&number));
@@ -187,6 +234,7 @@ async fn main() -> Result<()> {
             key_file,
             mtu,
             kill_switch,
+            keep_system_dns,
             rekey_secs,
         } => {
             let req = ConnectRequest {
@@ -200,7 +248,9 @@ async fn main() -> Result<()> {
                 city,
                 key_file,
                 mtu,
+                keep_system_dns,
                 exclude: Vec::new(),
+                measure_delay: true,
                 rekey_interval: rekey_secs.map(std::time::Duration::from_secs),
             };
             // Always-on: keep the tunnel up across server death / network changes until the

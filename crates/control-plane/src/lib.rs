@@ -10,11 +10,12 @@
 pub mod db;
 pub mod error;
 pub mod ip_alloc;
+mod limit;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
@@ -23,26 +24,28 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ipnet::IpNet;
 use rand_core::{OsRng, RngCore};
+use subtle::ConstantTimeEq;
 use tower_http::timeout::TimeoutLayer;
 
 use oxide_common::account::{generate_account_number, is_valid_account_number};
 use oxide_common::api::{
     AdminAddServerRequest, AdminAddServerResponse, AdminOverview, AdminServerInfo,
-    AdminServersResponse, ApiError, CreateAccountResponse, HeartbeatRequest, MeshListResponse,
-    MeshPeer, MeshRegisterRequest, MeshRegisterResponse, MultihopRegisterRequest, PeerEntry,
+    AdminServersResponse, CreateAccountResponse, HeartbeatRequest, MeshListResponse, MeshPeer,
+    MeshRegisterRequest, MeshRegisterResponse, MultihopRegisterRequest, PeerEntry,
     PeerListResponse, RegisterDeviceRequest, RegisterDeviceResponse, RelayEntry, RelayListResponse,
-    RotateTokenResponse, ServerConnection, ServerInfo, ServerListResponse, VersionResponse,
-    API_VERSION,
+    RemoveDevicesRequest, RemoveDevicesResponse, RenewDeviceRequest, RotateTokenResponse,
+    ServerConnection, ServerInfo, ServerListResponse, VersionResponse, API_VERSION,
 };
-use oxide_common::PublicKey;
+use oxide_common::{PublicKey, SecretKey, TransportKind};
 
 use db::{Db, DbRow, Val};
 use error::{ApiResult, AppError};
+use limit::{Limiter, ServerAuth};
 
 /// A server is considered unhealthy if its last heartbeat is older than this. A server
 /// that has *never* heartbeated is treated as healthy (it may not run the heartbeat
@@ -60,36 +63,88 @@ const ADMIN_SERVER_COLUMNS: &str = "id, endpoint, country, city, capacity, activ
     rx_bytes_total, daita_tx_real, daita_tx_cover, daita_rx_cover_dropped, decap_probes, \
     obfs_decode_failures, decoy_forwards, created_at";
 
-/// Max requests per source IP per [`RATE_WINDOW`]. Protects the account-number bearer
-/// auth from brute force and the account-creation endpoint from abuse.
+/// Maximum number of requests from one client in [`RATE_WINDOW`]. Protects the account numbers
+/// from a brute-force search. Requests from the VPN servers have no limit, because a client must
+/// not be able to use the limit of a server. The limit applies to their requests that fail.
 const RATE_MAX: u32 = 60;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
+const ACCOUNT_WINDOW: Duration = Duration::from_secs(3600);
+const DEVICE_WINDOW: Duration = Duration::from_secs(24 * 3600);
+/// The control plane removes a device that no client used for this time.
+pub const DEVICE_IDLE_SECS: i64 = 30 * DAY;
+const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+const DAY: i64 = 24 * 3600;
 /// Reject request bodies larger than this (JSON API — nothing is big).
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Drop requests that take longer than this.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-struct RateWindow {
-    start: Instant,
-    count: u32,
+/// Limits that an operator can change.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Devices of one account on all VPN servers together. An account is free, so without this
+    /// limit one person can use all the addresses of a server.
+    pub devices: u32,
+    /// Mesh devices of one account.
+    pub mesh_devices: u32,
+    /// New accounts from one client address in one hour.
+    pub accounts_per_hour: u32,
+    /// New devices (VPN and mesh, of all accounts) from one client address in 24 hours. Without
+    /// this limit, one address can make accounts until a server has no free tunnel address.
+    pub new_devices_per_day: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            devices: 16,
+            mesh_devices: 32,
+            accounts_per_hour: 10,
+            new_devices_per_day: 64,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: Db,
-    /// Fixed-window per-IP request counters.
-    rate: Arc<StdMutex<HashMap<IpAddr, RateWindow>>>,
+    limits: Limits,
+    requests: Arc<Limiter>,
+    new_accounts: Arc<Limiter>,
+    new_devices: Arc<Limiter>,
+    server_auth: Arc<ServerAuth>,
+    /// Proxies whose `X-Forwarded-For` header counts.
+    trusted_proxies: Arc<[IpNet]>,
     /// Admin bearer token gating remote server provisioning. `None` disables the admin API.
     admin_token: Option<Arc<String>>,
 }
 
 impl AppState {
     pub fn new(pool: Db) -> Self {
+        let limits = Limits::default();
         AppState {
             pool,
-            rate: Arc::new(StdMutex::new(HashMap::new())),
+            limits,
+            requests: Arc::new(Limiter::new(RATE_MAX, RATE_WINDOW)),
+            new_accounts: Arc::new(Limiter::new(limits.accounts_per_hour, ACCOUNT_WINDOW)),
+            new_devices: Arc::new(Limiter::new(limits.new_devices_per_day, DEVICE_WINDOW)),
+            server_auth: Arc::new(ServerAuth::new(RATE_MAX, RATE_WINDOW)),
+            trusted_proxies: Arc::new([]),
             admin_token: None,
         }
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self.new_accounts = Arc::new(Limiter::new(limits.accounts_per_hour, ACCOUNT_WINDOW));
+        self.new_devices = Arc::new(Limiter::new(limits.new_devices_per_day, DEVICE_WINDOW));
+        self
+    }
+
+    /// Use the `X-Forwarded-For` header of requests from these addresses.
+    pub fn with_trusted_proxies(mut self, proxies: Vec<IpNet>) -> Self {
+        self.trusted_proxies = proxies.into();
+        self
     }
 
     /// Enable the admin API (remote `add-server`) with this bearer token.
@@ -97,45 +152,69 @@ impl AppState {
         self.admin_token = token.map(Arc::new);
         self
     }
-
-    /// Fixed-window rate check: true if this IP is under the limit (and counts it).
-    fn allow(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let mut map = self.rate.lock().unwrap();
-        let w = map.entry(ip).or_insert(RateWindow {
-            start: now,
-            count: 0,
-        });
-        if now.duration_since(w.start) > RATE_WINDOW {
-            *w = RateWindow {
-                start: now,
-                count: 0,
-            };
-        }
-        if w.count >= RATE_MAX {
-            false
-        } else {
-            w.count += 1;
-            true
-        }
-    }
 }
 
-/// Per-IP rate-limiting middleware. Skips limiting when no peer address is available
-/// (e.g. tests that mount the router without connect info).
-async fn rate_limit(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if let Some(ci) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        if !state.allow(ci.0.ip()) {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(ApiError {
-                    error: "rate limit exceeded".into(),
-                }),
-            )
-                .into_response();
+/// The address of the client, for the limits in the handlers. `None` if the peer address is not
+/// available (a test that mounts the router with no connect info).
+#[derive(Clone, Copy)]
+struct ClientIp(Option<IpAddr>);
+
+/// Limit the requests of each client. There is no limit if there is no [`ClientIp`].
+async fn rate_limit(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>();
+    let client = peer.map(|peer| {
+        let peer = peer.0.ip();
+        if state.trusted_proxies.is_empty() && req.headers().contains_key("x-forwarded-for") {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    %peer,
+                    "a proxy sends requests, but --trusted-proxy is not set: all its clients \
+                     share one rate limit"
+                );
+            });
         }
+        limit::client_ip(peer, req.headers(), &state.trusted_proxies)
+    });
+    req.extensions_mut().insert(ClientIp(client));
+    let Some(client) = client else {
+        return next.run(req).await;
+    };
+
+    let refused = || AppError::TooManyRequests("rate limit exceeded".into()).into_response();
+    let now = Instant::now();
+    if req.uri().path().starts_with("/v1/internal/") {
+        let token = bearer(req.headers());
+        if !state.server_auth.allow(client, token.as_deref(), now) {
+            return refused();
+        }
+        let answer = next.run(req).await;
+        state
+            .server_auth
+            .record(client, token, answer.status(), now);
+        return answer;
+    }
+    let mut allowed = state.requests.allow(client, now);
+    if req.uri().path() == "/v1/accounts" {
+        allowed = allowed && state.new_accounts.allow(client, now);
+    }
+    if !allowed {
+        return refused();
     }
     next.run(req).await
+}
+
+/// Count a new device of this client.
+fn allow_new_device(state: &AppState, client: ClientIp) -> ApiResult<()> {
+    match client.0 {
+        Some(ip) if !state.new_devices.allow(ip, Instant::now()) => {
+            Err(AppError::TooManyRequests(format!(
+                "this address registered {} new devices in 24 hours; try again later",
+                state.limits.new_devices_per_day
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Build the API router.
@@ -148,6 +227,8 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/servers/best", get(best_server))
         .route("/v1/devices", post(register_device))
         .route("/v1/devices/multihop", post(register_device_multihop))
+        .route("/v1/devices/renew", post(renew_device))
+        .route("/v1/devices/remove", post(remove_devices))
         .route("/v1/mesh/register", post(mesh_register))
         .route("/v1/mesh", get(mesh_list))
         .route(
@@ -174,13 +255,51 @@ pub fn app(state: AppState) -> Router {
 
 /// Serve the API on an already-bound listener until the process exits. Uses connect
 /// info so the per-IP rate limiter can see the client address. Convenience so callers
-/// (and tests) don't need to depend on `axum` directly.
+/// (and tests) don't need to depend on `axum` directly. Also removes the idle devices, and warns
+/// about the servers in the database that clients cannot use.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
-    axum::serve(
-        listener,
-        app(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    match check_servers(&state.pool).await {
+        Ok(warnings) => {
+            for (server, problem) in warnings {
+                tracing::warn!(%server, "{problem}");
+            }
+        }
+        Err(e) => tracing::warn!(error = ?e, "could not check the servers in the database"),
+    }
+    let pool = state.pool.clone();
+    let purge = async move {
+        let mut tick = tokio::time::interval(PURGE_INTERVAL);
+        loop {
+            tick.tick().await;
+            match purge_idle_devices(&pool, db::now_unix()).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(devices = n, "removed idle devices"),
+                Err(e) => tracing::warn!(error = %e, "could not remove idle devices"),
+            }
+        }
+    };
+    let api = app(state).into_make_service_with_connect_info::<SocketAddr>();
+    tokio::select! {
+        r = async { axum::serve(listener, api).await } => r,
+        () = purge => unreachable!("the purge loop does not end"),
+    }
+}
+
+/// Remove the devices that no client used for [`DEVICE_IDLE_SECS`]. Their addresses are then free.
+pub async fn purge_idle_devices(pool: &Db, now: i64) -> Result<u64, sqlx::Error> {
+    let mut removed = 0;
+    for table in ["devices", "mesh_devices"] {
+        // 0 is a row from an older version of this program.
+        let sql = format!("DELETE FROM {table} WHERE last_seen > 0 AND last_seen < ?");
+        let oldest = day(now) - DEVICE_IDLE_SECS;
+        removed += pool.execute_count(&sql, &[Val::from(oldest)]).await?;
+    }
+    Ok(removed)
+}
+
+/// The start of the day. The database keeps only the day of the last use, not the time.
+fn day(unix: i64) -> i64 {
+    unix - unix.rem_euclid(DAY)
 }
 
 // GET /version — the API contract version + this build (unauthenticated). Lets clients and
@@ -391,6 +510,12 @@ pub fn random_token() -> String {
     B64.encode(bytes)
 }
 
+/// Compare two tokens in a time that does not depend on their contents, so that the time of an
+/// answer does not help to guess a token. The length is not a secret.
+fn same_token(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
 fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get(AUTHORIZATION)?
@@ -470,26 +595,11 @@ async fn best_server(
         .filter(|s| s.healthy)
         .filter(|s| country.is_none_or(|c| eq_ci(&s.country, c)))
         .filter(|s| city.is_none_or(|c| eq_ci(&s.city, c)))
-        .min_by(|a, b| {
-            load_factor(a)
-                .partial_cmp(&load_factor(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.active_peers.cmp(&b.active_peers))
-        });
+        .min_by(ServerInfo::cmp_load);
 
     candidate
         .map(Json)
         .ok_or_else(|| AppError::NotFound("no server matches the requested criteria".into()))
-}
-
-/// Fraction of capacity in use (lower is better). Uncapped servers compare by raw
-/// active-peer count.
-fn load_factor(s: &ServerInfo) -> f64 {
-    if s.capacity > 0 {
-        s.active_peers as f64 / s.capacity as f64
-    } else {
-        s.active_peers as f64
-    }
 }
 
 fn eq_ci(field: &Option<String>, want: &str) -> bool {
@@ -501,7 +611,17 @@ fn eq_ci(field: &Option<String>, want: &str) -> bool {
 async fn load_servers(state: &AppState) -> ApiResult<Vec<ServerInfo>> {
     let sql = format!("SELECT {SERVER_COLUMNS} FROM servers ORDER BY id");
     let rows = state.pool.fetch_all(&sql, &[]).await?;
-    rows.iter().map(server_info_from_row).collect()
+    // One bad row must not stop the clients of the other servers.
+    let servers = rows
+        .iter()
+        .filter_map(|row| match server_info_from_row(row) {
+            Ok(server) => Some(server),
+            Err(e) => {
+                tracing::warn!(server = %row.text("id"), error = ?e, "skipped a bad server row");
+                None
+            }
+        });
+    Ok(servers.collect())
 }
 
 fn server_info_from_row(row: &DbRow) -> ApiResult<ServerInfo> {
@@ -529,12 +649,14 @@ fn server_info_from_row(row: &DbRow) -> ApiResult<ServerInfo> {
 // POST /v1/devices
 async fn register_device(
     State(state): State<AppState>,
+    Extension(client): Extension<ClientIp>,
     headers: HeaderMap,
     Json(req): Json<RegisterDeviceRequest>,
 ) -> ApiResult<Json<RegisterDeviceResponse>> {
     let account = auth_account(&state, &headers).await?;
     let resp = register_core(
         &state,
+        client,
         &account,
         &req.public_key,
         &req.server_id,
@@ -549,6 +671,7 @@ async fn register_device(
 // a connection whose key/tunnel-IP are the exit's but whose endpoint is the entry relay.
 async fn register_device_multihop(
     State(state): State<AppState>,
+    Extension(client): Extension<ClientIp>,
     headers: HeaderMap,
     Json(req): Json<MultihopRegisterRequest>,
 ) -> ApiResult<Json<RegisterDeviceResponse>> {
@@ -560,7 +683,7 @@ async fn register_device_multihop(
     }
 
     // Look up the entry before registration: a bad entry id must not move the device.
-    // The entry's public host, on which it relays. Reuse its stored endpoint's host.
+    // The entry relays on the host of its own endpoint.
     let entry_endpoint = state
         .pool
         .scalar_opt_string(
@@ -569,12 +692,12 @@ async fn register_device_multihop(
         )
         .await?
         .ok_or_else(|| AppError::NotFound(format!("no such server: {}", req.entry_id)))?;
-    let entry_host = host_of(&entry_endpoint);
 
     // The tunnel terminates at the exit, so the device is a peer of the exit (and PQ,
     // if present, keys to the exit).
     let mut resp = register_core(
         &state,
+        client,
         &account,
         &req.public_key,
         &req.exit_id,
@@ -586,8 +709,62 @@ async fn register_device_multihop(
     let listen_port = ensure_relay(&state, &req.entry_id, &req.exit_id).await?;
 
     // Point the client at the entry relay instead of the exit directly.
-    resp.server.endpoint = format!("{entry_host}:{listen_port}");
+    resp.server.endpoint = with_port(&entry_endpoint, listen_port);
     Ok(Json(resp))
+}
+
+// POST /v1/devices/renew — the client still uses this device, so do not remove it as idle.
+async fn renew_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RenewDeviceRequest>,
+) -> ApiResult<StatusCode> {
+    let account = auth_account(&state, &headers).await?;
+    let today = day(db::now_unix());
+    let mut renewed = 0;
+    for table in ["devices", "mesh_devices"] {
+        let sql =
+            format!("UPDATE {table} SET last_seen = ? WHERE account_number = ? AND public_key = ?");
+        let params = [
+            Val::from(today),
+            Val::from(account.as_str()),
+            Val::from(req.public_key.to_base64()),
+        ];
+        renewed += state.pool.execute_count(&sql, &params).await?;
+    }
+    if renewed == 0 {
+        return Err(AppError::NotFound("no such device".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// POST /v1/devices/remove — remove one device of the account, or all of them. A POST, because
+// some proxies drop the body of a DELETE.
+async fn remove_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RemoveDevicesRequest>,
+) -> ApiResult<Json<RemoveDevicesResponse>> {
+    let account = auth_account(&state, &headers).await?;
+    let mut removed = 0;
+    for table in ["devices", "mesh_devices"] {
+        let mut sql = format!("DELETE FROM {table} WHERE account_number = ?");
+        let mut params = vec![Val::from(account.as_str())];
+        if let Some(key) = &req.public_key {
+            sql.push_str(" AND public_key = ?");
+            params.push(Val::from(key.to_base64()));
+        }
+        removed += state.pool.execute_count(&sql, &params).await?;
+    }
+    Ok(Json(RemoveDevicesResponse { removed }))
+}
+
+/// The error for an account that has its maximum number of devices.
+fn too_many_devices(max: u32) -> AppError {
+    AppError::Conflict(format!(
+        "this account has its maximum of {max} devices; remove the old ones with \
+         `oxide-client remove-devices`"
+    ))
 }
 
 /// Core device registration on `server_id`: allocates a tunnel IP and returns the connection
@@ -595,6 +772,7 @@ async fn register_device_multihop(
 /// is idempotent on the same server, and it moves the device when `server_id` is different.
 async fn register_core(
     state: &AppState,
+    client: ClientIp,
     account: &str,
     public_key: &PublicKey,
     server_id: &str,
@@ -633,6 +811,7 @@ async fn register_core(
     // UNIQUE public_key) turn a race into a violation, which we retry — the loser re-reads
     // and either returns the winner's row (same device) or allocates the next free IP. This
     // is what lets multiple API nodes share one database.
+    let mut counted = false;
     for _ in 0..ALLOC_RETRIES {
         // This key already has a row: re-register on the same server, or move to this one.
         if let Some(existing) = state
@@ -684,8 +863,12 @@ async fn register_core(
             state
                 .pool
                 .execute(
-                    "UPDATE devices SET pq_ciphertext = ? WHERE public_key = ?",
-                    &[Val::from(pq_ciphertext), Val::from(device_pk.as_str())],
+                    "UPDATE devices SET pq_ciphertext = ?, last_seen = ? WHERE public_key = ?",
+                    &[
+                        Val::from(pq_ciphertext),
+                        Val::from(day(db::now_unix())),
+                        Val::from(device_pk.as_str()),
+                    ],
                 )
                 .await?;
             return response_for(
@@ -701,16 +884,23 @@ async fn register_core(
             );
         }
 
+        if !std::mem::replace(&mut counted, true) {
+            allow_new_device(state, client)?;
+        }
         let used = used_ips(&state.pool, server_id).await?;
         let assigned = ip_alloc::allocate(cidr, server_ip, &used)
             .ok_or_else(|| AppError::Conflict("server subnet exhausted".into()))?;
 
+        // The count is in the INSERT, so SQLite cannot exceed the limit. On Postgres, requests at
+        // the same time can exceed it by the number of database connections.
         match state
             .pool
-            .execute(
+            .execute_count(
                 "INSERT INTO devices
-                    (account_number, public_key, server_id, tunnel_ip, pq_ciphertext, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                    (account_number, public_key, server_id, tunnel_ip, pq_ciphertext, created_at,
+                     last_seen)
+                 SELECT ?, ?, ?, ?, ?, ?, ?
+                 WHERE (SELECT COUNT(*) FROM devices WHERE account_number = ?) < ?",
                 &[
                     Val::from(account),
                     Val::from(device_pk.as_str()),
@@ -718,11 +908,15 @@ async fn register_core(
                     Val::from(assigned.to_string()),
                     Val::from(pq_ciphertext),
                     Val::from(db::now_unix()),
+                    Val::from(day(db::now_unix())),
+                    Val::from(account),
+                    Val::from(i64::from(state.limits.devices)),
                 ],
             )
             .await
         {
-            Ok(()) => {
+            Ok(0) => return Err(too_many_devices(state.limits.devices)),
+            Ok(_) => {
                 return response_for(
                     assigned.to_string(),
                     cidr,
@@ -762,6 +956,7 @@ const MESH_CIDR: &str = "100.64.0.0/16";
 // POST /v1/mesh/register — join the account's private mesh, get a mesh IP + the peer list.
 async fn mesh_register(
     State(state): State<AppState>,
+    Extension(client): Extension<ClientIp>,
     headers: HeaderMap,
     Json(req): Json<MeshRegisterRequest>,
 ) -> ApiResult<Json<MeshRegisterResponse>> {
@@ -771,6 +966,7 @@ async fn mesh_register(
 
     // Same lock-free, retry-on-conflict allocation as device registration (mesh_ip and
     // public_key are UNIQUE), so multiple API nodes can register mesh devices concurrently.
+    let mut counted = false;
     let mesh_ip = 'alloc: loop {
         if let Some(row) = state
             .pool
@@ -788,9 +984,10 @@ async fn mesh_register(
             state
                 .pool
                 .execute(
-                    "UPDATE mesh_devices SET endpoint = ? WHERE public_key = ?",
+                    "UPDATE mesh_devices SET endpoint = ?, last_seen = ? WHERE public_key = ?",
                     &[
                         Val::from(req.endpoint.as_str()),
+                        Val::from(day(db::now_unix())),
                         Val::from(device_pk.as_str()),
                     ],
                 )
@@ -798,25 +995,34 @@ async fn mesh_register(
             break 'alloc row.text("mesh_ip");
         }
 
+        if !std::mem::replace(&mut counted, true) {
+            allow_new_device(&state, client)?;
+        }
         let used = mesh_used_ips(&state.pool).await?;
         let assigned = ip_alloc::allocate(cidr, cidr.network(), &used)
             .ok_or_else(|| AppError::Conflict("mesh subnet exhausted".into()))?;
         match state
             .pool
-            .execute(
-                "INSERT INTO mesh_devices (account_number, public_key, mesh_ip, endpoint, created_at)
-                 VALUES (?, ?, ?, ?, ?)",
+            .execute_count(
+                "INSERT INTO mesh_devices
+                    (account_number, public_key, mesh_ip, endpoint, created_at, last_seen)
+                 SELECT ?, ?, ?, ?, ?, ?
+                 WHERE (SELECT COUNT(*) FROM mesh_devices WHERE account_number = ?) < ?",
                 &[
                     Val::from(account.as_str()),
                     Val::from(device_pk.as_str()),
                     Val::from(assigned.to_string()),
                     Val::from(req.endpoint.as_str()),
                     Val::from(db::now_unix()),
+                    Val::from(day(db::now_unix())),
+                    Val::from(account.as_str()),
+                    Val::from(i64::from(state.limits.mesh_devices)),
                 ],
             )
             .await
         {
-            Ok(()) => break 'alloc assigned.to_string(),
+            Ok(0) => return Err(too_many_devices(state.limits.mesh_devices)),
+            Ok(_) => break 'alloc assigned.to_string(),
             Err(e) if db::is_unique_violation(&e) => continue 'alloc,
             Err(e) => return Err(e.into()),
         }
@@ -920,12 +1126,14 @@ async fn ensure_relay(state: &AppState, entry_id: &str, exit_id: &str) -> ApiRes
     ))
 }
 
-/// Split `host:port` (or `[v6]:port`) into just the host part.
-fn host_of(endpoint: &str) -> String {
-    match endpoint.rsplit_once(':') {
-        Some((host, _port)) => host.trim_matches(['[', ']']).to_string(),
-        None => endpoint.to_string(),
-    }
+/// The same host as `endpoint`, with a different port. An IPv6 host keeps its brackets.
+fn with_port(endpoint: &str, port: u16) -> String {
+    let host = match endpoint.rsplit_once(':') {
+        // The colon is inside the brackets if there is no port.
+        Some((host, last)) if !last.ends_with(']') => host,
+        _ => endpoint,
+    };
+    format!("{host}:{port}")
 }
 
 /// Require the correct server auth token for `server_id` — the current token, or the
@@ -942,11 +1150,13 @@ async fn auth_server(state: &AppState, server_id: &str, headers: &HeaderMap) -> 
         .await?
         .ok_or(AppError::Unauthorized)?;
 
-    if row.text("auth_token") == token {
+    if same_token(&row.text("auth_token"), &token) {
         return Ok(());
     }
     // Accept the previous token only until its grace expiry.
-    let prev_ok = row.opt_text("prev_auth_token").as_deref() == Some(token.as_str())
+    let prev_ok = row
+        .opt_text("prev_auth_token")
+        .is_some_and(|prev| same_token(&prev, &token))
         && row
             .opt_int("prev_token_expires_at")
             .is_some_and(|exp| db::now_unix() < exp);
@@ -974,14 +1184,13 @@ async fn list_peers(
         .await?;
     let peers = rows
         .into_iter()
-        .map(|row| {
-            let pk = row.text("public_key");
+        .filter_map(|row| {
             let ip = row.text("tunnel_ip");
-            PeerEntry {
-                public_key: PublicKey::from_str(&pk).expect("stored key valid"),
+            Some(PeerEntry {
+                public_key: PublicKey::from_str(&row.text("public_key")).ok()?,
                 allowed_ips: vec![format!("{ip}/32")],
                 pq_ciphertext: row.opt_text("pq_ciphertext"),
-            }
+            })
         })
         .collect();
     Ok(Json(PeerListResponse { peers }))
@@ -1155,7 +1364,7 @@ pub struct NewServer<'a> {
 fn auth_admin(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     let expected = state.admin_token.as_ref().ok_or(AppError::Forbidden)?;
     match bearer(headers) {
-        Some(t) if t == **expected => Ok(()),
+        Some(t) if same_token(&t, expected) => Ok(()),
         _ => Err(AppError::Forbidden),
     }
 }
@@ -1172,25 +1381,24 @@ async fn admin_add_server(
         .cidr
         .parse()
         .map_err(|_| AppError::BadRequest(format!("invalid cidr: {}", req.cidr)))?;
-    let token = add_server(
-        &state.pool,
-        NewServer {
-            id: &req.id,
-            public_key: &req.public_key,
-            endpoint: &req.endpoint,
-            cidr,
-            country: req.country.as_deref(),
-            city: req.city.as_deref(),
-            capacity: req.capacity,
-            dns: req.dns.as_deref(),
-            obfuscation_key: req.obfuscation_key.as_deref(),
-            pq_public_key: req.pq_public_key.as_deref(),
-            transport: req.transport.as_deref(),
-            daita: req.daita,
-        },
-    )
-    .await
-    .map_err(AppError::Internal)?;
+    let server = NewServer {
+        id: &req.id,
+        public_key: &req.public_key,
+        endpoint: &req.endpoint,
+        cidr,
+        country: req.country.as_deref(),
+        city: req.city.as_deref(),
+        capacity: req.capacity,
+        dns: req.dns.as_deref(),
+        obfuscation_key: req.obfuscation_key.as_deref(),
+        pq_public_key: req.pq_public_key.as_deref(),
+        transport: req.transport.as_deref(),
+        daita: req.daita,
+    };
+    server.validate().map_err(AppError::BadRequest)?;
+    let token = add_server(&state.pool, server)
+        .await
+        .map_err(AppError::Internal)?;
     Ok(Json(AdminAddServerResponse { auth_token: token }))
 }
 
@@ -1341,8 +1549,125 @@ pub async fn rotate_server_token(
     Ok(Some((new_token, TOKEN_ROTATION_GRACE_SECS)))
 }
 
+/// What an operator must know about a server that gives no DNS address to its clients.
+pub fn no_dns_warning(tunnel_ip: &str) -> String {
+    format!(
+        "no DNS address: the clients will use {tunnel_ip}. Run a DNS resolver on that address, or \
+         they cannot resolve names"
+    )
+}
+
+/// Examine the servers in the database. An older version accepted values that a client cannot
+/// use. Returns `(server id, problem)` pairs.
+pub async fn check_servers(pool: &Db) -> ApiResult<Vec<(String, String)>> {
+    let rows = pool
+        .fetch_all("SELECT * FROM servers ORDER BY id", &[])
+        .await?;
+    let mut warnings = Vec::new();
+    for row in &rows {
+        let (id, cidr) = (row.text("id"), row.text("tunnel_cidr"));
+        let problem = match cidr.parse() {
+            Err(_) => Err(format!("bad subnet {cidr}")),
+            Ok(cidr) => NewServer {
+                id: &id,
+                public_key: &row.text("public_key"),
+                endpoint: &row.text("endpoint"),
+                cidr,
+                country: row.opt_text("country").as_deref(),
+                city: row.opt_text("city").as_deref(),
+                capacity: 0,
+                dns: row.opt_text("dns").as_deref(),
+                obfuscation_key: row.opt_text("obfuscation_key").as_deref(),
+                pq_public_key: row.opt_text("pq_public_key").as_deref(),
+                transport: row.opt_text("transport").as_deref(),
+                daita: row.int("daita") != 0,
+            }
+            .validate(),
+        };
+        if let Err(e) = problem {
+            warnings.push((id, format!("clients cannot use this server: {e}")));
+        } else if row.opt_text("dns").is_none() {
+            warnings.push((id, no_dns_warning(&row.text("tunnel_ip"))));
+        }
+    }
+    Ok(warnings)
+}
+
+/// The size of an ML-KEM-768 public key.
+const PQ_PUBLIC_KEY_LEN: usize = 1184;
+
+impl NewServer<'_> {
+    /// Find errors before the row is in the database: each client gets these values, and they are
+    /// also in the metrics.
+    pub fn validate(&self) -> Result<(), String> {
+        let id_ok = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        if self.id.is_empty() || self.id.len() > 64 || !self.id.chars().all(id_ok) {
+            return Err("the id must have 1 to 64 characters from A-Z a-z 0-9 . _ -".into());
+        }
+        PublicKey::from_str(self.public_key).map_err(|e| format!("bad public key: {e}"))?;
+        match self.endpoint.parse::<SocketAddr>() {
+            Ok(a) if a.port() != 0 && !a.ip().is_unspecified() => {}
+            _ => {
+                return Err(format!(
+                    "bad endpoint {}: want IP:port, or [IPv6]:port. A name does not work",
+                    self.endpoint
+                ))
+            }
+        }
+        if !self.cidr.addr().is_ipv4() || self.cidr.prefix_len() > 30 {
+            return Err("the subnet must be IPv4 with a prefix of /30 or shorter".into());
+        }
+        for place in [self.country, self.city].into_iter().flatten() {
+            if place.len() > 64 || place.chars().any(char::is_control) {
+                return Err("bad country or city".into());
+            }
+        }
+        if let Some(dns) = self.dns {
+            let dns: IpAddr = dns
+                .parse()
+                .map_err(|_| format!("bad dns {dns}: want an IP address"))?;
+            // The route to the endpoint goes around the tunnel, and so do these queries.
+            if self
+                .endpoint
+                .parse()
+                .is_ok_and(|e: SocketAddr| e.ip() == dns)
+            {
+                return Err(format!(
+                    "the dns {dns} is the endpoint; use the tunnel address of the server"
+                ));
+            }
+        }
+        if let Some(key) = self.obfuscation_key {
+            SecretKey::from_str(key).map_err(|e| format!("bad obfuscation key: {e}"))?;
+        }
+        if let Some(key) = self.pq_public_key {
+            let len = B64.decode(key).map_err(|_| "bad post-quantum key")?.len();
+            if len != PQ_PUBLIC_KEY_LEN {
+                return Err(format!(
+                    "the post-quantum key has {len} bytes, not {PQ_PUBLIC_KEY_LEN}"
+                ));
+            }
+        }
+        // A key with `plain`, or with no transport, means `obfs` (`InterfaceConfig::transport_kind`).
+        let stealth = match self.transport {
+            Some(name) => TransportKind::from_label(name)
+                .ok_or_else(|| format!("unknown transport {name}"))?
+                .is_stealth(),
+            None => self.obfuscation_key.is_some(),
+        };
+        if stealth && self.obfuscation_key.is_none() {
+            return Err("this transport needs an obfuscation key".into());
+        }
+        if self.daita && !stealth && self.obfuscation_key.is_none() {
+            return Err("DAITA needs the transport obfs, quic or mimic".into());
+        }
+        Ok(())
+    }
+}
+
 /// Insert a server row (used by the `add-server` CLI). Returns the generated auth token.
 pub async fn add_server(pool: &Db, s: NewServer<'_>) -> anyhow::Result<String> {
+    s.validate().map_err(anyhow::Error::msg)?;
     // The server takes the first usable host of its subnet as its own tunnel IP.
     let server_ip = s
         .cidr
@@ -1379,18 +1704,22 @@ pub async fn add_server(pool: &Db, s: NewServer<'_>) -> anyhow::Result<String> {
 }
 
 #[cfg(test)]
-mod host_of_tests {
-    use super::host_of;
+mod with_port_tests {
+    use super::with_port;
 
     #[test]
-    fn extracts_host_from_v4_and_bracketed_v6_endpoints() {
-        // IPv4 host:port.
-        assert_eq!(host_of("203.0.113.7:51820"), "203.0.113.7");
-        // Bracketed IPv6 host:port — the brackets are trimmed and the inner colons kept.
-        assert_eq!(host_of("[2001:db8::1]:51820"), "2001:db8::1");
-        assert_eq!(host_of("[fe80::1]:80"), "fe80::1");
-        // A bare hostname without a port passes through unchanged.
-        assert_eq!(host_of("relay.example"), "relay.example");
+    fn replaces_the_port_and_keeps_the_brackets() {
+        for (endpoint, expected) in [
+            ("203.0.113.7:51820", "203.0.113.7:7"),
+            ("[2001:db8::1]:51820", "[2001:db8::1]:7"),
+            ("[fe80::1]:80", "[fe80::1]:7"),
+            ("relay.example:51820", "relay.example:7"),
+            // No port in the stored endpoint.
+            ("relay.example", "relay.example:7"),
+            ("[2001:db8::1]", "[2001:db8::1]:7"),
+        ] {
+            assert_eq!(with_port(endpoint, 7), expected);
+        }
     }
 }
 

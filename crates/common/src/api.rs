@@ -36,7 +36,7 @@ pub struct CreateAccountResponse {
 pub struct ServerInfo {
     pub id: String,
     pub public_key: PublicKey,
-    /// Public UDP endpoint, `host:port`.
+    /// Public endpoint, `IP:port`.
     pub endpoint: String,
     #[serde(default)]
     pub country: Option<String>,
@@ -55,6 +55,17 @@ pub struct ServerInfo {
     /// The client encapsulates to it and sends the ciphertext at registration.
     #[serde(default)]
     pub pq_public_key: Option<String>,
+}
+
+impl ServerInfo {
+    /// Order by load, the lowest first: the used part of the capacity, then the number of peers.
+    /// A server with no capacity limit compares by its number of peers.
+    pub fn cmp_load(&self, other: &Self) -> std::cmp::Ordering {
+        let factor = |s: &Self| f64::from(s.active_peers) / f64::from(s.capacity.max(1));
+        factor(self)
+            .total_cmp(&factor(other))
+            .then(self.active_peers.cmp(&other.active_peers))
+    }
 }
 
 fn default_true() -> bool {
@@ -191,6 +202,24 @@ pub struct RelayListResponse {
     pub relays: Vec<RelayEntry>,
 }
 
+/// Tell the control plane that the client still uses this device (VPN or mesh).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenewDeviceRequest {
+    pub public_key: PublicKey,
+}
+
+/// Remove one device of the account, or all of them if there is no key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveDevicesRequest {
+    #[serde(default)]
+    pub public_key: Option<PublicKey>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveDevicesResponse {
+    pub removed: u64,
+}
+
 /// Register this device into the account's private mesh (a Tailscale-style overlay of
 /// the user's own devices), reporting where it's reachable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,7 +259,7 @@ pub struct AdminAddServerRequest {
     pub id: String,
     /// WireGuard public key (base64).
     pub public_key: String,
-    /// Public UDP endpoint, `host:port`.
+    /// Public endpoint, `IP:port`.
     pub endpoint: String,
     /// Tunnel subnet CIDR, e.g. `10.8.0.0/24`.
     pub cidr: String,
@@ -272,7 +301,7 @@ pub struct RotateTokenResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminServerInfo {
     pub id: String,
-    /// Public UDP endpoint, `host:port`.
+    /// Public endpoint, `IP:port`.
     pub endpoint: String,
     #[serde(default)]
     pub country: Option<String>,

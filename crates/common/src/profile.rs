@@ -40,7 +40,7 @@ pub fn default_path(name: &str) -> Option<PathBuf> {
 /// Load and parse a TOML profile. Returns `Ok(None)` if the file simply doesn't exist (running
 /// with flags only is fine); a malformed file is a hard error so typos don't pass silently.
 pub fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ProfileError> {
-    match std::fs::read_to_string(path) {
+    match crate::secret_file::read_to_string(path) {
         Ok(s) => toml::from_str(&s)
             .map(Some)
             .map_err(|source| ProfileError::Parse {

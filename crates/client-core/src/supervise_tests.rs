@@ -20,6 +20,8 @@ enum Step {
     LoseLink,
     /// The tunnel runs until the caller stops it.
     Run,
+    /// The user asks for a new identity while the tunnel runs.
+    NewIdentity,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +38,7 @@ struct ScriptedHost {
     calls: Mutex<Vec<Call>>,
     /// Set to stop the supervisor when the `Run` step starts.
     stop: watch::Sender<bool>,
+    identity: watch::Sender<u64>,
 }
 
 impl ScriptedHost {
@@ -45,6 +48,7 @@ impl ScriptedHost {
             steps: Mutex::new(steps.into()),
             calls: Mutex::default(),
             stop,
+            identity: watch::Sender::new(0),
         };
         (host, stop_rx)
     }
@@ -65,6 +69,8 @@ impl ScriptedHost {
 }
 
 impl Host for ScriptedHost {
+    async fn recover(&self) {}
+
     fn arm(&self, endpoints: &[PermittedEndpoint]) -> std::io::Result<()> {
         self.calls
             .lock()
@@ -99,6 +105,11 @@ impl Host for ScriptedHost {
                 stop.await;
                 Ok(TunnelOutcome::Disconnected)
             }
+            Step::NewIdentity => {
+                self.identity.send_modify(|v| *v += 1);
+                stop.await;
+                Ok(TunnelOutcome::Disconnected)
+            }
         }
     }
 }
@@ -125,13 +136,20 @@ const SERVER_B: &str = "203.0.113.2:51820";
 /// A control plane with servers `a` and `b`, and a request for an automatic server.
 /// Returns the request, the control-plane address and the tokens of `a` and `b`.
 async fn control_plane(dir: &TestDir) -> (ConnectRequest, SocketAddr, [String; 2]) {
+    control_plane_with(dir, [SERVER_A, SERVER_B]).await
+}
+
+async fn control_plane_with(
+    dir: &TestDir,
+    endpoints: [&str; 2],
+) -> (ConnectRequest, SocketAddr, [String; 2]) {
     let pool = db::connect(&dir.0.join("cp.db").to_string_lossy())
         .await
         .unwrap();
     let mut tokens = Vec::new();
     for (id, endpoint, cidr) in [
-        ("a", SERVER_A, "10.1.0.0/24"),
-        ("b", SERVER_B, "10.2.0.0/24"),
+        ("a", endpoints[0], "10.1.0.0/24"),
+        ("b", endpoints[1], "10.2.0.0/24"),
     ] {
         let public_key = keys::public_from_secret(&keys::generate_secret()).to_base64();
         let server = NewServer {
@@ -170,7 +188,9 @@ fn request(control_plane: String, account: String, dir: &TestDir) -> ConnectRequ
         city: None,
         key_file: dir.0.join("device.key"),
         mtu: None,
+        keep_system_dns: false,
         exclude: Vec::new(),
+        measure_delay: false, // no packets to SERVER_A or SERVER_B
         rekey_interval: None,
     }
 }
@@ -190,14 +210,13 @@ async fn run(
     policy: ReconnectPolicy,
     stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (_identity, identity_rx) = watch::channel(0);
     let session = supervise(
         host,
         req,
         kill_switch,
         policy,
         stop,
-        identity_rx,
+        host.identity.subscribe(),
         |_| {},
         |_| {},
     );
@@ -291,4 +310,126 @@ async fn a_silent_control_plane_does_not_hold_the_supervisor() {
     result.unwrap();
     assert!(stopped_at.elapsed() < Duration::from_secs(1));
     assert!(host.servers().is_empty());
+}
+
+#[tokio::test]
+async fn delay_breaks_a_tie_between_servers_with_equal_load() {
+    let dir = TestDir::new("tie");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let near = listener.local_addr().unwrap().to_string();
+    // The probe to the first server fails: TCP cannot connect to the broadcast address.
+    let (mut req, _, _) = control_plane_with(&dir, ["255.255.255.255:9", &near]).await;
+    req.measure_delay = true;
+    let resolved = resolve_connection(&req).await.unwrap();
+    assert_eq!(resolved.server_id.as_deref(), Some("b"));
+
+    // Without a measurement the choice is the first id.
+    let dir = TestDir::new("tie-first");
+    let (req, _, _) = control_plane(&dir).await;
+    let resolved = resolve_connection(&req).await.unwrap();
+    assert_eq!(resolved.server_id.as_deref(), Some("a"));
+}
+
+/// The old device must not hold an address and one of the devices of the account.
+#[tokio::test]
+async fn a_new_identity_removes_the_old_device() {
+    let dir = TestDir::new("identity");
+    let (req, _, tokens) = control_plane(&dir).await;
+    let (host, stop) = ScriptedHost::new([Step::NewIdentity, Step::NewIdentity, Step::Run]);
+    let cc = ControlClient::new(&req.control_plane);
+    let key_file = req.key_file.clone();
+    run(&host, req, false, fast(), stop).await.unwrap();
+
+    let mut devices = cc.fetch_peers("a", &tokens[0]).await.unwrap();
+    devices.extend(cc.fetch_peers("b", &tokens[1]).await.unwrap());
+    let current = keys::public_from_secret(&load_or_create_key(&key_file).unwrap());
+    let devices: Vec<_> = devices.into_iter().map(|p| p.public_key).collect();
+    assert_eq!(devices, [current]);
+}
+
+#[tokio::test]
+async fn a_connected_client_renews_its_device() {
+    let dir = TestDir::new("renew");
+    let (req, _, _) = control_plane(&dir).await;
+    let cc = ControlClient::new(&req.control_plane);
+    let device = keys::public_from_secret(&keys::generate_secret());
+    cc.register_device(&req.account, device, "a", None)
+        .await
+        .unwrap();
+    let pool = db::connect(&dir.0.join("cp.db").to_string_lossy())
+        .await
+        .unwrap();
+    pool.execute("UPDATE devices SET last_seen = 1", &[])
+        .await
+        .unwrap();
+    let renew = keep_registered(
+        &req.control_plane,
+        &[],
+        &req.account,
+        device,
+        Duration::from_millis(20),
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(1), renew).await;
+    let seen = pool.scalar_i64("SELECT last_seen FROM devices", &[]).await;
+    assert!(seen.unwrap() > 1, "the client did not renew");
+}
+
+/// An older control plane accepted values that a client cannot use.
+#[tokio::test]
+async fn a_server_with_a_bad_value_is_avoided() {
+    for change in ["dns = 'resolver.example'", "endpoint = 'vpn.example:51820'"] {
+        let dir = TestDir::new("bad-server");
+        let (req, _, _) = control_plane(&dir).await;
+        let pool = db::connect(&dir.0.join("cp.db").to_string_lossy())
+            .await
+            .unwrap();
+        // Without the change, the first choice is `a`.
+        let sql = format!("UPDATE servers SET {change} WHERE id = 'a'");
+        pool.execute(&sql, &[]).await.unwrap();
+        let (host, stop) = ScriptedHost::new([Step::Run]);
+        run(&host, req, false, fast(), stop).await.unwrap();
+        assert_eq!(host.servers(), [SERVER_B.parse().unwrap()], "{change}");
+    }
+}
+
+/// Three servers: exit `x`, and `a` and `b` as possible entries. The relay port shows the entry.
+#[tokio::test]
+async fn multihop_avoids_an_entry_that_failed() {
+    let dir = TestDir::new("entry");
+    let (mut req, _, _) = control_plane(&dir).await;
+    let pool = db::connect(&dir.0.join("cp.db").to_string_lossy())
+        .await
+        .unwrap();
+    let public_key = keys::public_from_secret(&keys::generate_secret()).to_base64();
+    let exit = NewServer {
+        id: "x",
+        public_key: &public_key,
+        endpoint: "203.0.113.9:51820",
+        cidr: "10.9.0.0/24".parse().unwrap(),
+        country: None,
+        city: None,
+        capacity: 0,
+        dns: None,
+        obfuscation_key: None,
+        pq_public_key: None,
+        transport: None,
+        daita: false,
+    };
+    add_server(&pool, exit).await.unwrap();
+    req.exit = Some("x".into());
+
+    // Both entries fail in turn. With no other entry, the client uses a failed one again.
+    let (host, stop) = ScriptedHost::new([Step::LoseLink, Step::LoseLink, Step::Run]);
+    run(&host, req.clone(), false, fast(), stop).await.unwrap();
+    let entries: Vec<_> = host.servers().iter().map(|a| a.ip().to_string()).collect();
+    assert_eq!(entries, ["203.0.113.1", "203.0.113.2", "203.0.113.1"]);
+
+    // The location applies to the entry.
+    pool.execute("UPDATE servers SET country = 'CA' WHERE id = 'b'", &[])
+        .await
+        .unwrap();
+    req.country = Some("CA".into());
+    let (host, stop) = ScriptedHost::new([Step::Run]);
+    run(&host, req, false, fast(), stop).await.unwrap();
+    assert_eq!(host.servers()[0].ip().to_string(), "203.0.113.2");
 }

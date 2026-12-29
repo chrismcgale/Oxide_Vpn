@@ -10,6 +10,13 @@
 #      packet to the "internet" may leave.
 #   4. mimic (TCP) + kill switch. The client connects. When the server dies, the client process
 #      stays alive, the kill switch stays active, and nothing leaks.
+#   5. Crash. After kill -9 the kill switch stays. `unblock` removes it, and restores the routes
+#      and the DNS configuration.
+#
+# In all parts the host also sends DNS queries to the server in resolv.conf. The operator's DNS
+# address is the same as the address of the resolver on the client's local network, which is the
+# worst case: only a host route keeps the queries in the tunnel. The client has a private
+# /etc, so the test does not change the files of the host.
 #
 # Before the client starts, a control capture must SEE the test traffic on both families. If it
 # does not, the test cannot detect a leak and it fails.
@@ -32,6 +39,7 @@ BIN=target/debug
 CP_IP=10.73.0.1
 CPURL="http://$CP_IP:8080"
 NET4=10.60.0.2 NET6=fd00:60::2
+LAN_DNS=10.70.0.1
 declare -A SRV_IP=([a]=10.71.0.2 [b]=10.72.0.2 [m]=10.74.0.2)
 declare -A SRV_PID=()
 CLI_PID="" CAP_PID="" GEN_PID="" CP_PID="" ECHO_PID=""
@@ -134,6 +142,7 @@ for id in a b m; do
     else
         extra=(--country XA)
     fi
+    extra+=(--dns "$LAN_DNS")
     third=$(( $(printf '%d' "'$id") - 96 + 80 ))
     "$CP_BIN" --db "$DB" add-server --id "$id" --public-key "$PUB" \
         --endpoint "${SRV_IP[$id]}:$port" --cidr "10.$third.0.0/24" "${extra[@]}" >"$DIR/add.log"
@@ -146,6 +155,7 @@ listen_port = $port
 $stealth
 [nat]
 egress = "eth0"
+allow = ["10.60.0.0/24", "10.70.0.0/24"] # the networks of this test have private addresses
 [control_plane]
 url = "$CPURL"
 server_id = "$id"
@@ -167,12 +177,19 @@ ACCT=$(ip netns exec "$CLI" "$CLIENT" account --control-plane "$CPURL" | tr -dc 
 
 # Test traffic: UDP to the internet host on both families and, with "onlink", also to the
 # gateway, which is reachable with no default route.
+mkdir "$DIR/etc"
+cp /etc/hosts /etc/nsswitch.conf /etc/passwd /etc/ld.so.cache "$DIR/etc/" 2>/dev/null || true
+RESOLV="$DIR/etc/resolv.conf"
+printf 'nameserver %s\n' "$LAN_DNS" | tee "$RESOLV" >"$DIR/resolv.orig"
 start_traffic() {
     ip netns exec "$CLI" bash -c '
         while :; do
-            for dst in "$@"; do echo leak >"/dev/udp/$dst/9"; done 2>/dev/null
+            for dst in "${@:2}"; do echo leak >"/dev/udp/$dst/9"; done 2>/dev/null
+            while read -r key dns; do
+                [ "$key" = nameserver ] && echo query >"/dev/udp/$dns/53"
+            done <"$1" 2>/dev/null
             sleep 0.2
-        done' _ "$NET4" "$NET6" ${1:+10.70.0.1 fd00:70::1} &
+        done' _ "$RESOLV" "$NET4" "$NET6" ${1:+10.70.0.1 fd00:70::1} &
     GEN_PID=$!
 }
 stop_traffic() { kill "$GEN_PID" 2>/dev/null || true; wait "$GEN_PID" 2>/dev/null || true; GEN_PID=""; }
@@ -203,13 +220,31 @@ assert_only() {
     fi
 }
 
+# Run the client with a private /etc. Also hide systemd-resolved: `resolvectl` in a namespace
+# finds the index of oxide0 there, and the host's daemon uses it for a link of the host.
+as_client() {
+    exec ip netns exec "$CLI" unshare -m bash -c '
+        [ ! -d /run/systemd/resolve ] || mount -t tmpfs none /run/systemd/resolve
+        mount --bind "$1" /etc && shift && exec "$@"' _ "$DIR/etc" "$@"
+}
 start_client() { # start_client <log> <args...>
     local log=$1; shift
-    ip netns exec "$CLI" env RUST_LOG=info "$CLIENT" connect --control-plane "$CPURL" \
+    as_client env RUST_LOG=info "$CLIENT" connect --control-plane "$CPURL" \
         --account "$ACCT" --key-file "$DIR/device.key" "$@" >"$log" 2>&1 &
     CLI_PID=$!
 }
 stop_client() { kill -TERM "$CLI_PID" 2>/dev/null || true; wait "$CLI_PID" 2>/dev/null || true; CLI_PID=""; }
+
+# assert_dns <tunnel|original> <name>
+assert_dns() {
+    local state="neither the original nor ours"
+    if cmp -s "$RESOLV" "$DIR/resolv.orig"; then
+        state=original
+    elif grep -q "Managed by oxide-vpn" "$RESOLV"; then
+        state=tunnel
+    fi
+    if [ "$state" = "$1" ]; then pass "$2"; else fail "$2 (state: $state)"; fi
+}
 
 # assert_ks <active|absent> <name>. Reads the full rule set, and prints it if the check fails.
 # Do not use "nft | grep -q" here: grep stops at the first match, nft then gets SIGPIPE, and
@@ -239,10 +274,11 @@ echo "== 0. control: without a VPN the capture sees the test traffic =="
 start_capture "$DIR/0.pcap"; start_traffic onlink; sleep 3; stop_traffic; stop_capture
 if [ "$(count "$DIR/0.pcap" "udp dst port 9 and dst host $NET4")" -gt 0 ] &&
    [ "$(count "$DIR/0.pcap" "ip6 and udp dst port 9 and dst host $NET6")" -gt 0 ] &&
-   [ "$(count "$DIR/0.pcap" "udp dst port 9 and dst host 10.70.0.1")" -gt 0 ]; then
-    pass "IPv4, IPv6 and on-link leaks are detectable"
+   [ "$(count "$DIR/0.pcap" "udp dst port 9 and dst host 10.70.0.1")" -gt 0 ] &&
+   [ "$(count "$DIR/0.pcap" "udp dst port 53 and dst host $LAN_DNS")" -gt 0 ]; then
+    pass "IPv4, IPv6, on-link and DNS leaks are detectable"
 else
-    fail "IPv4, IPv6 and on-link leaks are detectable"
+    fail "IPv4, IPv6, on-link and DNS leaks are detectable"
 fi
 
 echo
@@ -266,6 +302,7 @@ if [ -z "$FIRST" ]; then
     fail "the first tunnel carries traffic"; cat "$DIR/cli1.log"; exit 1
 fi
 pass "the first tunnel carries traffic (server $FIRST)"
+assert_dns tunnel "the client changes the DNS configuration"
 kill -9 "${SRV_PID[$FIRST]}"; unset "SRV_PID[$FIRST]"
 echo "  killed server $FIRST; waiting for the failover (up to 300 s) ..."
 if wait_exit_ip "${SRV_IP[$SECOND]}" 75; then
@@ -287,6 +324,7 @@ echo "== 2. a deliberate disconnect restores the host =="
 assert_ks active "the kill switch is active before the disconnect"
 stop_client
 assert_ks absent "the kill switch is removed"
+assert_dns original "the DNS configuration is restored"
 if wait_exit_ip 10.70.0.2 5; then pass "direct IPv4 works again"; else fail "direct IPv4 works again"; fi
 if ip netns exec "$CLI" ping -6 -c 1 -W 2 "$NET6" >/dev/null 2>&1; then
     pass "direct IPv6 works again"
@@ -295,13 +333,13 @@ else
 fi
 
 echo
-echo "== 3. no kill switch: IPv6 does not go around the IPv4 tunnel =="
+echo "== 3. no kill switch: IPv6 and DNS do not go around the IPv4 tunnel =="
 start_client "$DIR/cli3.log" --server "$SECOND"
 if wait_exit_ip "${SRV_IP[$SECOND]}" 30; then pass "tunnel up"; else fail "tunnel up"; fi
 start_capture "$DIR/3.pcap"; start_traffic; sleep 5; stop_traffic; stop_capture
 # Neighbour discovery and multicast on the local link are not a leak. All else must be the tunnel.
 ND="(icmp6 and (ip6[40] = 135 or ip6[40] = 136)) or (ip6 and dst net ff02::/16)"
-assert_only "$DIR/3.pcap" "$WG_A or $WG_B or $API or $ND" "no IPv4 or IPv6 leak"
+assert_only "$DIR/3.pcap" "$WG_A or $WG_B or $API or $ND" "no IPv4, IPv6 or DNS leak"
 stop_client
 
 echo
@@ -330,8 +368,27 @@ assert_only "$DIR/4.pcap" "$MIMIC or $API" "no leak before and after the server 
 stop_client
 assert_ks absent "the kill switch is removed"
 
+echo
+echo "== 5. a crash keeps the kill switch, and unblock restores the host =="
+ROUTES_BEFORE=$(ip -n "$CLI" route)
+start_client "$DIR/cli5.log" --server "$SECOND" --kill-switch
+if wait_exit_ip "${SRV_IP[$SECOND]}" 30; then pass "tunnel up"; else fail "tunnel up"; fi
+kill -9 "$CLI_PID"; wait "$CLI_PID" 2>/dev/null || true; CLI_PID=""
+sleep 1
+assert_ks active "the kill switch is still active"
+if [ -z "$(exit_ip)" ]; then pass "no traffic after the crash"; else fail "no traffic after the crash"; fi
+if (as_client "$CLIENT" unblock); then pass "unblock succeeds"; else fail "unblock succeeds"; fi
+assert_ks absent "the kill switch is removed"
+assert_dns original "the DNS configuration is restored"
+if [ "$(ip -n "$CLI" route)" = "$ROUTES_BEFORE" ]; then
+    pass "the routes are restored"
+else
+    fail "the routes are restored"; ip -n "$CLI" route | sed 's/^/    /'
+fi
+if wait_exit_ip 10.70.0.2 5; then pass "direct IPv4 works again"; else fail "direct IPv4 works again"; fi
+
 if [ $RC -ne 0 ]; then
-    for log in cp srva srvb srvm cli1 cli3 cli4; do
+    for log in cp srva srvb srvm cli1 cli3 cli4 cli5; do
         echo "== $log log (end) =="; tail -40 "$DIR/$log.log" 2>/dev/null || true
     done
 fi

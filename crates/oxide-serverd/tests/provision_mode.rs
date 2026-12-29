@@ -37,6 +37,9 @@ async fn provision_output_and_database_are_private() {
     .await
     .unwrap();
     assert!(output.status.success(), "{output:?}");
+    // Oxide has no resolver, so the operator must know that one is necessary.
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Run a DNS resolver"), "{text}");
 
     assert!(std::fs::read_to_string(&config)
         .unwrap()

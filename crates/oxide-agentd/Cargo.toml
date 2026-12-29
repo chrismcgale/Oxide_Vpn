@@ -1,4 +1,5 @@
 [package]
+license = "AGPL-3.0-or-later"
 name = "oxide-agentd"
 version = "0.1.0"
 edition = "2021"
@@ -8,6 +9,7 @@ name = "oxide-agentd"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 oxide-common = { path = "../common" }
 oxide-client-core = { path = "../client-core" }
 oxide-wg-core = { path = "../wg-core" }

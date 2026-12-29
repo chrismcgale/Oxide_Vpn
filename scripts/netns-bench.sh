@@ -15,7 +15,12 @@
 # Uses iperf3 when installed, else a small Python TCP sender/receiver (single stream).
 # Builds RELEASE binaries (debug numbers are meaningless for a benchmark).
 #
-# Requires root.  Run:  sudo bash scripts/netns-bench.sh   (env: SECS=5 MODES="plain obfs")
+# Each mode runs RUNS times, one mode after the other in each round, so a slow period of the host
+# does not hit only one mode. The table gives the median and the range.
+#
+# Run as root, or with no root in a private user namespace:
+#   sudo bash scripts/netns-bench.sh           (env: SECS=5 RUNS=5 MODES="plain obfs" CPUS=0-3)
+#   unshare -Urnm bash -c 'mount -t tmpfs t /run && bash scripts/netns-bench.sh'
 set -euo pipefail
 
 CLI=oxide-cli
@@ -23,6 +28,9 @@ SRV=oxide-srv
 DIR=$(mktemp -d)
 BIN=target/release
 SECS=${SECS:-5}
+RUNS=${RUNS:-5}
+# Optional: limit the benchmark to these CPUs, for example "0-3".
+[ -n "${CPUS:-}" ] && taskset -cp "$CPUS" $$ >/dev/null
 MODES=${MODES:-"veth plain obfs quic daita kernel-wg"}
 
 cleanup() {
@@ -178,31 +186,44 @@ rtt() { # avg RTT in ms over 20 pings
         awk -F/ '/^rtt|^round-trip/ {printf "%.3f", $5}'
 }
 
-echo
-printf '%-10s %12s %10s\n' MODE "Mbit/s" "RTT ms"
-printf '%-10s %12s %10s\n' ---- ------ ------
-for mode in $MODES; do
-    fresh_namespaces
-    target=10.8.0.1
-    case $mode in
-        veth) target=10.50.0.1 ;;
-        kernel-wg)
-            if ! command -v wg >/dev/null || ! start_kernel_wg; then
-                printf '%-10s %12s %10s\n' "$mode" "n/a" "n/a"; continue
-            fi
-            sleep 1 ;;
-        *) start_oxide "$mode" ;;
-    esac
-    if ! ip netns exec "$CLI" ping -c 2 -W 2 "$target" >/dev/null 2>&1; then
-        printf '%-10s %12s %10s\n' "$mode" "FAIL" "-"
-        cat "$DIR/srv.log" "$DIR/cli.log" 2>/dev/null | tail -10
-        stop_all; continue
-    fi
-    lat=$(rtt "$target")
-    mbps=$(throughput "$target")
-    printf '%-10s %12s %10s\n' "$mode" "$mbps" "$lat"
-    stop_all
+for run in $(seq "$RUNS"); do
+    for mode in $MODES; do
+        fresh_namespaces
+        target=10.8.0.1
+        case $mode in
+            veth) target=10.50.0.1 ;;
+            kernel-wg)
+                if ! command -v wg >/dev/null || ! start_kernel_wg; then
+                    [ "$run" = 1 ] && echo "kernel-wg: not available, skipped"
+                    continue
+                fi
+                sleep 1 ;;
+            *) start_oxide "$mode" ;;
+        esac
+        if ip netns exec "$CLI" ping -c 2 -W 2 "$target" >/dev/null 2>&1; then
+            lat=$(rtt "$target")
+            echo "$mode $run $(throughput "$target") $lat" | tee -a "$DIR/results"
+        else
+            echo "$mode $run FAIL"
+            cat "$DIR/srv.log" "$DIR/cli.log" 2>/dev/null | tail -10
+        fi
+        stop_all
+    done
 done
+
+python3 - "$DIR/results" <<'PY'
+import statistics, sys
+rows = {}
+for line in open(sys.argv[1]):
+    mode, _, mbps, rtt = line.split()
+    rows.setdefault(mode, []).append((float(mbps), float(rtt)))
+print(f"\n{'MODE':<10} {'RUNS':>4} {'Mbit/s median':>14} {'range':>19} {'RTT ms median':>14}")
+for mode, values in rows.items():
+    mbps, rtt = zip(*values)
+    span = f"{min(mbps):.1f} to {max(mbps):.1f}"
+    print(f"{mode:<10} {len(values):>4} {statistics.median(mbps):>14.1f} {span:>19} "
+          f"{statistics.median(rtt):>14.3f}")
+PY
 echo
 echo "tool: $(command -v iperf3 >/dev/null && echo iperf3 || echo 'python single-stream TCP')," \
-     "${SECS}s per mode, $(nproc) CPUs, kernel $(uname -r)"
+     "${SECS}s for each run, $(nproc) CPUs, kernel $(uname -r)"

@@ -26,6 +26,27 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  postgres:
+    name: control plane on Postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: oxide_cp
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Account, device and allocation flow on Postgres
+        env:
+          OXIDE_TEST_PG_URL: postgres://postgres@localhost:5432/oxide_cp
+        run: cargo test -p oxide-control-plane --test postgres -- --ignored
+
   live-client:
     name: live client host state (root)
     runs-on: ubuntu-latest
@@ -35,14 +56,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install networking tools
         run: sudo apt-get update && sudo apt-get install -y nftables iproute2
-      - name: Routes, kill switch and teardown in a private network namespace
+      - name: Routes, kill switch, DNS and teardown in private namespaces
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -nm
         run: cargo test -p oxide-client-core --test live -- --ignored --test-threads=1
-      - name: Reconnect through the agent in a private network namespace
+      - name: Reconnect through the agent in private namespaces
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -nm
+        run: cargo test -p oxide-agentd --test live -- --ignored --test-threads=1
+
+      - name: NAT rules of the server in a private network namespace
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
-        run: cargo test -p oxide-agentd --test live -- --ignored
+        run: cargo test -p oxide-net-linux --test live -- --ignored
 
   audit:
     name: cargo-deny (advisories)

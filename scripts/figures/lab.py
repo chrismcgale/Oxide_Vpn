@@ -123,6 +123,7 @@ listen_port = 51820
 {extra}
 [nat]
 egress = "eth0"
+allow = ["10.0.0.0/8"]
 [control_plane]
 url = "{self.url}"
 server_id = "{sid}"

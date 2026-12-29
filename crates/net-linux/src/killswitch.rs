@@ -10,13 +10,18 @@
 //!   * IPv6 neighbour discovery, but only if one of those endpoints is IPv6. Without it the
 //!     host cannot find the link address of its IPv6 gateway.
 //!
-//! The chain is in the `inet` family, so the policy applies to IPv4 and IPv6.
+//! A `forward` chain, also with a `drop` policy, does the same for traffic that the host routes for
+//! others: containers, virtual machines, a hotspot. It permits only the tunnel interface, in the
+//! two directions. So with the kill switch, networks behind the host cannot reach each other.
+//!
+//! The chains are in the `inet` family, so the policy applies to IPv4 and IPv6.
 //!
 //! [`enable`] replaces the rules in one transaction, so a change of server has no moment without
 //! a drop policy. This module does not decide when to remove the table. The table stays until
 //! [`disable`], also if the process stops, so a crash blocks traffic and does not leak it.
 //!
-//! Limits: the chain filters IP output only. ARP and raw packet sockets (DHCP clients use these)
+//! Limits: the chains filter IP packets that the host sends or routes. A guest on a layer 2 bridge
+//! with a physical interface does not go through them. The chains filter IP packets only. ARP and raw packet sockets (DHCP clients use these)
 //! are not affected. Every local process can send to a permitted endpoint.
 //!
 //! The rules go over **netlink** (via `rustables`), with no `nft` binary. The permit set is pure
@@ -26,7 +31,10 @@
 use std::io;
 
 use oxide_common::killswitch::{PermittedEndpoint, L4};
-use rustables::expr::{Cmp, CmpOp, Meta, MetaType, Payload, Register};
+use rustables::error::QueryError;
+use rustables::expr::{
+    Bitwise, Cmp, CmpOp, ConnTrackState, Conntrack, ConntrackKey, Meta, MetaType, Payload, Register,
+};
 use rustables::sys::NFT_PAYLOAD_TRANSPORT_HEADER;
 use rustables::{
     Batch, Chain, ChainPolicy, ChainType, Hook, HookClass, MsgType, Protocol, ProtocolFamily, Rule,
@@ -34,14 +42,16 @@ use rustables::{
 };
 
 const TABLE: &str = "oxide-ks";
-const CHAIN: &str = "output";
 
-/// A single permit in the kill-switch `output` chain. Everything not matched by a permit is
+/// A single permit in a kill-switch chain. Everything not matched by a permit is
 /// dropped by the chain's `drop` policy. Pure data so the policy is testable without the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Permit {
     /// Allow traffic leaving via this interface (by name): loopback and the tunnel.
     OutInterface(String),
+    /// Allow traffic that comes in on this interface if it belongs to a flow that is not new:
+    /// replies from the tunnel to a forwarded flow. The VPN server cannot start a connection.
+    RepliesFrom(String),
     /// Allow traffic to one remote address, protocol and port.
     Endpoint(PermittedEndpoint),
     /// Allow one ICMPv6 message type (neighbour solicitation or advertisement).
@@ -65,16 +75,24 @@ pub fn permits(tun_if: &str, endpoints: &[PermittedEndpoint]) -> Vec<Permit> {
     permits
 }
 
+/// The permit set for traffic that the host forwards: only through the tunnel.
+pub fn forward_permits(tun_if: &str) -> Vec<Permit> {
+    vec![
+        Permit::OutInterface(tun_if.to_string()),
+        Permit::RepliesFrom(tun_if.to_string()),
+    ]
+}
+
 /// Install the kill switch, or replace the rules of an active one with no gap between them.
 pub fn enable(tun_if: &str, endpoints: &[PermittedEndpoint]) -> io::Result<()> {
-    apply(&permits(tun_if, endpoints))
+    apply(&permits(tun_if, endpoints), &forward_permits(tun_if))
         .map_err(|e| io::Error::other(format!("installing kill switch via netlink: {e}")))
 }
 
-/// Build the `inet oxide-ks` table + `drop`-policy output chain + one accept rule per permit,
-/// and send it as one netlink transaction. The first add makes the delete valid when there is no
+/// Build the `inet oxide-ks` table + `drop`-policy chains + one accept rule per permit, and send
+/// it as one netlink transaction. The first add makes the delete valid when there is no
 /// table; the delete then removes the old rules in the same transaction.
-fn apply(permits: &[Permit]) -> Result<(), Box<dyn std::error::Error>> {
+fn apply(output: &[Permit], forward: &[Permit]) -> Result<(), Box<dyn std::error::Error>> {
     let mut batch = Batch::new();
 
     let table = Table::new(ProtocolFamily::Inet).with_name(TABLE);
@@ -82,10 +100,23 @@ fn apply(permits: &[Permit]) -> Result<(), Box<dyn std::error::Error>> {
     batch.add(&table, MsgType::Del);
     batch.add(&table, MsgType::Add);
 
-    // output chain, default drop: only the permits below get through.
-    let chain = Chain::new(&table)
-        .with_name(CHAIN)
-        .with_hook(Hook::new(HookClass::Out, 0))
+    add_chain(&mut batch, &table, "output", HookClass::Out, output)?;
+    add_chain(&mut batch, &table, "forward", HookClass::Forward, forward)?;
+    batch.send()?;
+    Ok(())
+}
+
+/// Add a chain that drops all packets except the permitted ones.
+fn add_chain(
+    batch: &mut Batch,
+    table: &Table,
+    name: &str,
+    hook: HookClass,
+    permits: &[Permit],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let chain = Chain::new(table)
+        .with_name(name)
+        .with_hook(Hook::new(hook, 0))
         .with_type(ChainType::Filter)
         .with_policy(ChainPolicy::Drop);
     batch.add(&chain, MsgType::Add);
@@ -93,6 +124,17 @@ fn apply(permits: &[Permit]) -> Result<(), Box<dyn std::error::Error>> {
     for p in permits {
         let rule = match p {
             Permit::OutInterface(name) => Rule::new(&chain)?.oiface(name)?.accept(),
+            Permit::RepliesFrom(name) => {
+                let states = ConnTrackState::ESTABLISHED | ConnTrackState::RELATED;
+                // The register has the state as a number in host byte order.
+                let mask = Bitwise::new(states.bits().to_ne_bytes(), 0u32.to_ne_bytes())?;
+                Rule::new(&chain)?
+                    .iiface(name)?
+                    .with_expr(Conntrack::new(ConntrackKey::State))
+                    .with_expr(mask)
+                    .with_expr(Cmp::new(CmpOp::Neq, 0u32.to_ne_bytes()))
+                    .accept()
+            }
             Permit::Endpoint(PermittedEndpoint { addr, proto }) => {
                 let proto = match proto {
                     L4::Tcp => Protocol::TCP,
@@ -118,24 +160,44 @@ fn apply(permits: &[Permit]) -> Result<(), Box<dyn std::error::Error>> {
         };
         batch.add(&rule, MsgType::Add);
     }
-
-    batch.send()?;
     Ok(())
 }
 
-/// Remove the kill switch. Idempotent — deleting a table that isn't there is ignored.
+/// Remove the kill switch. A table that does not exist is not an error. All other failures are,
+/// for example no privilege: the caller must not report that traffic is free when it is not.
 pub fn disable() -> io::Result<()> {
     let mut batch = Batch::new();
     let table = Table::new(ProtocolFamily::Inet).with_name(TABLE);
     batch.add(&table, MsgType::Del);
-    // A `Del` of a non-existent table errors (ENOENT); teardown must stay idempotent.
-    let _ = batch.send();
-    Ok(())
+    match batch.send() {
+        Ok(()) => Ok(()),
+        Err(QueryError::NetlinkError(e)) => match io::Error::from_raw_os_error(e.error.abs()) {
+            e if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            e => Err(e),
+        },
+        Err(e) => Err(io::Error::other(e)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `unblock` said that the traffic was free when a normal user could not remove the rules.
+    #[test]
+    fn a_removal_without_privilege_is_an_error() {
+        // Capabilities belong to a thread, so this is correct also when root runs the tests.
+        let result = std::thread::spawn(|| {
+            let header = [0x2008_0522u32, 0]; // version 3, this thread
+            let none = [0u32; 6];
+            // SAFETY: the two arrays have the size that version 3 of the call reads.
+            let rc = unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), none.as_ptr()) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            disable()
+        });
+        let error = result.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
 
     #[test]
     fn permits_only_lo_the_tunnel_and_the_given_endpoints() {

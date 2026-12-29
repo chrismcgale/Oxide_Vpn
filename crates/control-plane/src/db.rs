@@ -13,7 +13,7 @@
 //! written once (SQLite `?` style) and the schema DDL is the only place that branches.
 //!
 //! What is stored: account numbers; per device the public key, server, tunnel IP, post-quantum
-//! ciphertext and creation time; per mesh device also its real endpoint. No traffic data. The
+//! ciphertext, creation time and day of last use; per mesh device also its real endpoint. No traffic data. The
 //! SQLite file is not encrypted; its mode is 0600. `THREAT_MODEL.md` has the full list.
 
 use std::str::FromStr;
@@ -143,20 +143,28 @@ impl Db {
     /// Run a statement (INSERT/UPDATE). Returns the raw `sqlx::Error` so callers can inspect
     /// e.g. `is_unique_violation()` (which works for both backends).
     pub async fn execute(&self, sql: &str, params: &[Val]) -> std::result::Result<(), sqlx::Error> {
-        match self {
-            Db::Sqlite(p) => {
-                bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
-                    .execute(p)
-                    .await?;
-            }
+        self.execute_count(sql, params).await.map(|_| ())
+    }
+
+    /// Run a statement and return the number of rows that it changed.
+    pub async fn execute_count(
+        &self,
+        sql: &str,
+        params: &[Val],
+    ) -> std::result::Result<u64, sqlx::Error> {
+        Ok(match self {
+            Db::Sqlite(p) => bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
+                .execute(p)
+                .await?
+                .rows_affected(),
             Db::Postgres(p) => {
                 let sql = pg_sql(sql);
                 bind_all!(sqlx::query(AssertSqlSafe(sql)), params)
                     .execute(p)
-                    .await?;
+                    .await?
+                    .rows_affected()
             }
-        }
-        Ok(())
+        })
     }
 
     /// Fetch at most one row.
@@ -306,7 +314,9 @@ pub async fn connect(database_url: &str) -> Result<Db> {
             .await
             .context("opening postgres database")?;
         init_schema_pg(&pool).await?;
-        Ok(Db::Postgres(pool))
+        let db = Db::Postgres(pool);
+        start_idle_time(&db).await?;
+        Ok(db)
     } else {
         let path = database_url
             .strip_prefix("sqlite://")
@@ -332,8 +342,21 @@ pub async fn connect(database_url: &str) -> Result<Db> {
             .await
             .context("opening sqlite database")?;
         init_schema_sqlite(&pool).await?;
-        Ok(Db::Sqlite(pool))
+        let db = Db::Sqlite(pool);
+        start_idle_time(&db).await?;
+        Ok(db)
     }
+}
+
+/// Rows from an older version have no day of last use. Their idle time starts now.
+async fn start_idle_time(db: &Db) -> Result<()> {
+    for table in ["devices", "mesh_devices"] {
+        let sql = format!("UPDATE {table} SET last_seen = ? WHERE last_seen = 0");
+        db.execute(&sql, &[Val::from(now_unix())])
+            .await
+            .context("setting the last use of old devices")?;
+    }
+    Ok(())
 }
 
 async fn init_schema_sqlite(pool: &SqlitePool) -> Result<()> {
@@ -379,7 +402,8 @@ async fn init_schema_sqlite(pool: &SqlitePool) -> Result<()> {
             server_id      TEXT NOT NULL REFERENCES servers(id),
             tunnel_ip      TEXT NOT NULL,
             pq_ciphertext  TEXT,
-            created_at     INTEGER NOT NULL
+            created_at     INTEGER NOT NULL,
+            last_seen      INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS mesh_devices (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -387,7 +411,8 @@ async fn init_schema_sqlite(pool: &SqlitePool) -> Result<()> {
             public_key     TEXT NOT NULL UNIQUE,
             mesh_ip        TEXT NOT NULL UNIQUE,
             endpoint       TEXT NOT NULL,
-            created_at     INTEGER NOT NULL
+            created_at     INTEGER NOT NULL,
+            last_seen      INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS relays (
             entry_id    TEXT NOT NULL REFERENCES servers(id),
@@ -433,6 +458,8 @@ async fn init_schema_sqlite(pool: &SqlitePool) -> Result<()> {
         "ALTER TABLE servers ADD COLUMN obfs_decode_failures INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE servers ADD COLUMN decoy_forwards INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE devices ADD COLUMN pq_ciphertext TEXT",
+        "ALTER TABLE devices ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE mesh_devices ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0",
         // Concurrency-safe allocation constraints (2C), added idempotently so existing
         // databases pick them up. On a legacy DB that already holds duplicates, index
         // creation fails and is ignored (uniqueness simply isn't enforced there yet).
@@ -488,7 +515,8 @@ async fn init_schema_pg(pool: &PgPool) -> Result<()> {
             server_id      TEXT NOT NULL REFERENCES servers(id),
             tunnel_ip      TEXT NOT NULL,
             pq_ciphertext  TEXT,
-            created_at     BIGINT NOT NULL
+            created_at     BIGINT NOT NULL,
+            last_seen      BIGINT NOT NULL DEFAULT 0
         )"#,
         r#"CREATE TABLE IF NOT EXISTS mesh_devices (
             id             BIGSERIAL PRIMARY KEY,
@@ -496,7 +524,8 @@ async fn init_schema_pg(pool: &PgPool) -> Result<()> {
             public_key     TEXT NOT NULL UNIQUE,
             mesh_ip        TEXT NOT NULL UNIQUE,
             endpoint       TEXT NOT NULL,
-            created_at     BIGINT NOT NULL
+            created_at     BIGINT NOT NULL,
+            last_seen      BIGINT NOT NULL DEFAULT 0
         )"#,
         r#"CREATE TABLE IF NOT EXISTS relays (
             entry_id    TEXT NOT NULL REFERENCES servers(id),
@@ -527,6 +556,8 @@ async fn init_schema_pg(pool: &PgPool) -> Result<()> {
         "ALTER TABLE servers ADD COLUMN IF NOT EXISTS decap_probes BIGINT NOT NULL DEFAULT 0",
         "ALTER TABLE servers ADD COLUMN IF NOT EXISTS obfs_decode_failures BIGINT NOT NULL DEFAULT 0",
         "ALTER TABLE servers ADD COLUMN IF NOT EXISTS decoy_forwards BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_seen BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE mesh_devices ADD COLUMN IF NOT EXISTS last_seen BIGINT NOT NULL DEFAULT 0",
     ];
     for stmt in statements {
         sqlx::query(stmt)

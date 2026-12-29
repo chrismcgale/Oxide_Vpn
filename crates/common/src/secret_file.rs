@@ -63,6 +63,32 @@ fn temp_sibling(target: &Path) -> io::Result<PathBuf> {
     Ok(target.with_file_name(tmp))
 }
 
+/// Read a file that holds a secret. If other local users can use the file, write a warning to
+/// standard error. It is not an error, because a program that ran before must still start.
+pub fn read_to_string(path: &Path) -> io::Result<String> {
+    if let Some(warning) = exposed(path) {
+        eprintln!("warning: {warning}");
+    }
+    std::fs::read_to_string(path)
+}
+
+/// The warning for a secret file that the group or other users can use.
+#[cfg(unix)]
+fn exposed(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).ok()?;
+    let mode = meta.permissions().mode() & 0o777;
+    (meta.is_file() && mode & 0o077 != 0).then(|| {
+        let path = path.display();
+        format!("{path} holds a secret, but its mode is {mode:04o}. Correct it: chmod 600 {path}")
+    })
+}
+
+#[cfg(not(unix))]
+fn exposed(_path: &Path) -> Option<String> {
+    None
+}
+
 /// Make sure that `path` exists and that only its owner can use it, for a program that opens the
 /// file itself (SQLite). A new file is empty with mode 0600. An existing file loses the
 /// permissions of the group and of other users.
@@ -147,6 +173,20 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"secret");
         assert_eq!(mode(&target), 0o600);
+    }
+
+    #[test]
+    fn a_secret_that_others_can_read_gives_a_warning() {
+        let dir = TestDir::new("exposed");
+        let path = dir.0.join("key");
+        for (mode, exposed_to_others) in [(0o600, false), (0o400, false), (0o640, true)] {
+            write_with_mode(&path, "secret", mode);
+            assert_eq!(exposed(&path).is_some(), exposed_to_others, "{mode:o}");
+            assert_eq!(read_to_string(&path).unwrap(), "secret");
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert!(exposed(&path).is_none());
+        assert!(read_to_string(&path).is_err());
     }
 
     #[test]

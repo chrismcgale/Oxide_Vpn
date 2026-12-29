@@ -16,138 +16,67 @@
 //!
 //! Pure tokio UDP: no root, no privileges, unit-testable over loopback.
 
-use std::collections::HashMap;
+mod flows;
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::{ToSocketAddrs, UdpSocket};
-use tokio::sync::Mutex;
-use tracing::{debug, warn};
 
-const BUF: usize = 2048;
+pub use flows::Flows;
+
+/// Room for the largest datagram of each transport (`OBFS_BUF` in `wg-core`).
+const BUF: usize = 4096;
 /// Drop a client flow after this much inactivity.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Maximum number of clients of one relay. Each one uses a file descriptor.
+const MAX_FLOWS: usize = 4096;
 /// How often to sweep idle flows.
 const REAP_INTERVAL: Duration = Duration::from_secs(30);
-
-struct Flow {
-    upstream: Arc<UdpSocket>,
-    pump: tokio::task::AbortHandle,
-    last_seen: Instant,
-}
-
-impl Drop for Flow {
-    fn drop(&mut self) {
-        self.pump.abort();
-    }
-}
 
 /// A relay forwarding one entry port to one exit endpoint.
 pub struct Relay {
     listen: Arc<UdpSocket>,
-    exit: SocketAddr,
+    flows: Flows,
 }
 
 impl Relay {
     /// Bind the listen socket. Use `local_addr` afterward to learn the port when binding
     /// to `:0`.
     pub async fn bind(listen_addr: impl ToSocketAddrs, exit: SocketAddr) -> io::Result<Self> {
-        let listen = UdpSocket::bind(listen_addr).await?;
-        Ok(Relay {
-            listen: Arc::new(listen),
-            exit,
-        })
+        Ok(Self::new(UdpSocket::bind(listen_addr).await?, exit))
+    }
+
+    /// Relay on a socket that is already bound, for example a dual-stack one.
+    pub fn new(listen: UdpSocket, exit: SocketAddr) -> Self {
+        let listen = Arc::new(listen);
+        Relay {
+            flows: Flows::new(listen.clone(), exit, MAX_FLOWS, IDLE_TIMEOUT),
+            listen,
+        }
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listen.local_addr()
     }
 
-    /// Run the relay forever, forwarding client<->exit datagrams.
+    /// Run the relay forever, forwarding client<->exit datagrams. A drop of the future closes
+    /// all sockets.
     pub async fn run(self) -> io::Result<()> {
-        let flows: Arc<Mutex<HashMap<SocketAddr, Flow>>> = Arc::new(Mutex::new(HashMap::new()));
-        spawn_reaper(flows.clone());
-
         let mut buf = [0u8; BUF];
+        let mut reap = tokio::time::interval(REAP_INTERVAL);
         loop {
-            let (n, client) = self.listen.recv_from(&mut buf).await?;
-
-            let upstream = {
-                let mut map = flows.lock().await;
-                match map.get_mut(&client) {
-                    Some(flow) => {
-                        flow.last_seen = Instant::now();
-                        flow.upstream.clone()
-                    }
-                    None => match self.new_flow(client, &mut map).await {
-                        Some(up) => up,
-                        None => continue,
-                    },
+            tokio::select! {
+                r = self.listen.recv_from(&mut buf) => {
+                    let (n, client) = r?;
+                    self.flows.forward(&buf[..n], client).await;
                 }
-            };
-
-            if let Err(e) = upstream.send(&buf[..n]).await {
-                warn!(%client, ?e, "relay: forward to exit failed");
+                _ = reap.tick() => self.flows.reap().await,
             }
         }
     }
-
-    /// Create a new client flow: a private upstream socket connected to the exit, plus a
-    /// pump task copying exit replies back to the client via the listen socket.
-    async fn new_flow(
-        &self,
-        client: SocketAddr,
-        map: &mut HashMap<SocketAddr, Flow>,
-    ) -> Option<Arc<UdpSocket>> {
-        let upstream = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(?e, "relay: upstream bind failed");
-                return None;
-            }
-        };
-        if let Err(e) = upstream.connect(self.exit).await {
-            warn!(exit = %self.exit, ?e, "relay: upstream connect failed");
-            return None;
-        }
-        let upstream = Arc::new(upstream);
-
-        let listen = self.listen.clone();
-        let up = upstream.clone();
-        let pump = tokio::spawn(async move {
-            let mut b = [0u8; BUF];
-            // Reply to the client through the LISTEN socket, so the client sees it
-            // coming from entry:listen_port (its WG endpoint).
-            while let Ok(m) = up.recv(&mut b).await {
-                let _ = listen.send_to(&b[..m], client).await;
-            }
-        });
-
-        map.insert(
-            client,
-            Flow {
-                upstream: upstream.clone(),
-                pump: pump.abort_handle(),
-                last_seen: Instant::now(),
-            },
-        );
-        debug!(%client, exit = %self.exit, "relay: new flow");
-        Some(upstream)
-    }
-}
-
-fn spawn_reaper(flows: Arc<Mutex<HashMap<SocketAddr, Flow>>>) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(REAP_INTERVAL);
-        loop {
-            tick.tick().await;
-            let mut map = flows.lock().await;
-            // Dropping a Flow aborts its pump task.
-            map.retain(|_, flow| flow.last_seen.elapsed() < IDLE_TIMEOUT);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -229,5 +158,56 @@ mod tests {
         assert_eq!(f1, relay_addr);
         assert_eq!(f2, relay_addr);
         assert_ne!(seen1, seen2);
+    }
+
+    /// Datagrams with false source addresses must not use all the file descriptors, and must not
+    /// stop the clients that have a session.
+    #[tokio::test]
+    async fn a_flood_of_new_sources_has_a_limit_and_does_not_stop_a_client() {
+        // The exit answers only a "handshake", as WireGuard does.
+        let exit = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exit_addr = exit.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; BUF];
+            loop {
+                let (n, src) = exit.recv_from(&mut b).await.unwrap();
+                if &b[..n] == b"handshake" {
+                    let _ = exit.send_to(b"answer", src).await;
+                }
+            }
+        });
+        let listen = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let flows = Flows::new(listen, exit_addr, 10, IDLE_TIMEOUT);
+        let connect = |client: &'static UdpSocket| {
+            let flows = &flows;
+            async move {
+                flows
+                    .forward(b"handshake", client.local_addr().unwrap())
+                    .await;
+                let mut b = [0u8; BUF];
+                tokio::time::timeout(Duration::from_millis(500), client.recv(&mut b))
+                    .await
+                    .is_ok()
+            }
+        };
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            clients.push(&*Box::leak(Box::new(socket)));
+        }
+
+        assert!(connect(clients[0]).await);
+        for i in 0..1000u32 {
+            let fake = SocketAddr::from((std::net::Ipv4Addr::from(0x7f01_0000 + i), 9));
+            flows.forward(b"junk", fake).await;
+        }
+        assert_eq!(flows.len().await, 10);
+        let first = clients[0].local_addr().unwrap();
+        assert!(flows.contains(&first).await, "the flood removed a client");
+
+        // After a second, the flows with no answer make room for a new client.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(connect(clients[1]).await, "a new client has no service");
+        assert!(flows.contains(&first).await);
     }
 }

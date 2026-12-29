@@ -14,12 +14,14 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, Mutex};
+use tokio::time::{timeout_at, Instant};
 use tracing::debug;
 
 use oxide_mimicry::{
@@ -54,10 +56,32 @@ struct Reader {
     acc: Vec<u8>,
 }
 
-type OutMap = Arc<Mutex<HashMap<SocketAddr, mpsc::UnboundedSender<Vec<u8>>>>>;
+/// Bounds for the server. Any host can open a TCP connection, and each one uses a file descriptor
+/// and memory.
+#[derive(Clone, Copy)]
+struct Limits {
+    connections: usize,
+    /// For one client address. Some clients share an address behind NAT.
+    per_address: usize,
+    /// A new connection must send its first valid tunnel datagram in this time.
+    first_datagram: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    connections: 4096,
+    per_address: 64,
+    first_datagram: Duration::from_secs(10),
+};
+/// Datagrams that wait for one client, or for the engine. As with UDP, a full queue to a client
+/// drops datagrams.
+const QUEUE: usize = 1024;
+/// The delay after a failed `accept`, for example with no free file descriptor.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+type OutMap = Arc<StdMutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>;
 
 struct ServerSide {
-    inbound: Mutex<mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
+    inbound: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     outbound: OutMap,
     local_addr: SocketAddr,
     key: [u8; 32],
@@ -85,35 +109,23 @@ impl MimicTransport {
 
     /// Listen on `addr`, accepting mimicked TLS connections from clients.
     pub async fn bind(addr: SocketAddr, key: [u8; 32]) -> io::Result<Self> {
-        let listener = TcpListener::bind(addr).await?;
-        let local_addr = listener.local_addr()?;
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
-        let outbound: OutMap = Arc::new(Mutex::new(HashMap::new()));
+        Self::bind_with(addr, key, LIMITS)
+    }
 
-        let out_accept = outbound.clone();
-        tokio::spawn(async move {
-            loop {
-                let (stream, peer) = match listener.accept().await {
-                    Ok(x) => x,
-                    Err(_) => continue,
-                };
-                let _ = stream.set_nodelay(true);
-                let (read, write) = stream.into_split();
-                let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                out_accept.lock().await.insert(peer, out_tx.clone());
-                // Respond with a mimicked ServerHello.
-                let _ = out_tx.send(server_hello());
-                tokio::spawn(writer_task(write, out_rx));
-                tokio::spawn(reader_task(
-                    read,
-                    peer,
-                    key,
-                    in_tx.clone(),
-                    out_accept.clone(),
-                ));
-                debug!(%peer, "mimic: accepted TLS-looking connection");
-            }
-        });
+    fn bind_with(addr: SocketAddr, key: [u8; 32], limits: Limits) -> io::Result<Self> {
+        let socket = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        socket.set_reuseaddr(true)?;
+        // The accepted connections inherit this. It removes the clients that disappeared.
+        socket.set_keepalive(true)?;
+        socket.bind(addr)?;
+        let listener = socket.listen(1024)?;
+        let local_addr = listener.local_addr()?;
+        let (in_tx, in_rx) = mpsc::channel(QUEUE);
+        let outbound: OutMap = OutMap::default();
+        tokio::spawn(accept_loop(listener, key, limits, in_tx, outbound.clone()));
 
         Ok(MimicTransport {
             inner: Inner::Server(ServerSide {
@@ -142,8 +154,8 @@ impl MimicTransport {
             }
             Inner::Server(s) => {
                 let framed = frame_app_data(&obfuscate(&s.key, buf));
-                if let Some(tx) = s.outbound.lock().await.get(&addr) {
-                    let _ = tx.send(framed);
+                if let Some(tx) = s.outbound.lock().unwrap().get(&addr) {
+                    let _ = tx.try_send(framed);
                 }
                 Ok(buf.len())
             }
@@ -194,43 +206,92 @@ impl MimicTransport {
     }
 }
 
-/// Drain framed byte blobs to the socket.
-async fn writer_task(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
-    while let Some(bytes) = rx.recv().await {
-        if write.write_all(&bytes).await.is_err() {
-            break;
+async fn accept_loop(
+    listener: TcpListener,
+    key: [u8; 32],
+    limits: Limits,
+    in_tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    outbound: OutMap,
+) {
+    while !in_tx.is_closed() {
+        let (stream, peer) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                debug!(error = %e, "mimic: accept failed");
+                tokio::time::sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
+        let (out_tx, out_rx) = mpsc::channel(QUEUE);
+        {
+            let mut map = outbound.lock().unwrap();
+            let same_address = map.keys().filter(|p| p.ip() == peer.ip()).count();
+            if map.len() >= limits.connections || same_address >= limits.per_address {
+                debug!(%peer, "mimic: too many connections");
+                continue;
+            }
+            map.insert(peer, out_tx);
         }
+        let _ = stream.set_nodelay(true);
+        debug!(%peer, "mimic: accepted TLS-looking connection");
+        let (in_tx, outbound) = (in_tx.clone(), outbound.clone());
+        tokio::spawn(async move {
+            let (read, write) = stream.into_split();
+            // The end of one half ends the other half.
+            tokio::select! {
+                () = writer(write, out_rx) => {}
+                () = reader(read, peer, key, in_tx, limits.first_datagram) => {}
+            }
+            outbound.lock().unwrap().remove(&peer);
+        });
+    }
+}
+
+/// Send a mimicked ServerHello, and then the framed datagrams from the queue.
+async fn writer(mut write: OwnedWriteHalf, mut rx: mpsc::Receiver<Vec<u8>>) {
+    let mut next = Some(server_hello());
+    while let Some(bytes) = next {
+        if write.write_all(&bytes).await.is_err() {
+            return;
+        }
+        next = rx.recv().await;
     }
 }
 
 /// Read TLS records from one client, decode application_data into datagrams, and forward
-/// them (tagged with the client's address) to the shared inbound channel.
-async fn reader_task(
+/// them (tagged with the client's address) to the shared inbound channel. A full channel stops
+/// the read, so TCP slows the client down.
+async fn reader(
     mut read: OwnedReadHalf,
     peer: SocketAddr,
     key: [u8; 32],
-    in_tx: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
-    outbound: OutMap,
+    in_tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    first_datagram: Duration,
 ) {
     let mut acc: Vec<u8> = Vec::new();
     let mut tmp = [0u8; READ_CHUNK];
+    let mut deadline = Some(Instant::now() + first_datagram);
     loop {
         while let Some((consumed, ct, payload)) = read_record(&acc) {
             acc.drain(..consumed);
             if ct == REC_APPLICATION_DATA {
                 if let Some(data) = deobfuscate(&key, &payload) {
-                    if in_tx.send((data, peer)).is_err() {
+                    deadline = None;
+                    if in_tx.send((data, peer)).await.is_err() {
                         return;
                     }
                 }
             }
             // else: skip the client's ClientHello / other handshake records.
         }
-        match read.read(&mut tmp).await {
-            Ok(0) | Err(_) => {
-                outbound.lock().await.remove(&peer);
-                return;
+        let more = async {
+            match deadline {
+                Some(at) => timeout_at(at, read.read(&mut tmp)).await.unwrap_or(Ok(0)),
+                None => read.read(&mut tmp).await,
             }
+        };
+        match more.await {
+            Ok(0) | Err(_) => return,
             Ok(n) => acc.extend_from_slice(&tmp[..n]),
         }
     }
@@ -260,5 +321,51 @@ mod tests {
         assert_eq!(&first[1..3], &[0x03, 0x01]);
         assert_eq!(first[5], 0x01);
         assert!(first.windows(SNI.len()).any(|w| w == SNI.as_bytes()));
+    }
+
+    /// Wait until the server closes the connection. False if it stays open.
+    async fn closes(stream: &mut TcpStream) -> bool {
+        let mut buf = [0u8; 4096];
+        let end = async { while !matches!(stream.read(&mut buf).await, Ok(0) | Err(_)) {} };
+        tokio::time::timeout(Duration::from_millis(600), end)
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn the_server_limits_its_connections() {
+        let key = [1u8; 32];
+        let limits = Limits {
+            connections: 10,
+            per_address: 2,
+            first_datagram: Duration::from_millis(200),
+        };
+        let server = MimicTransport::bind_with("127.0.0.1:0".parse().unwrap(), key, limits);
+        let server = server.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let client = MimicTransport::connect(addr, key).await.unwrap();
+        client.send_to(b"hello", addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, client_addr) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        // The second connection sends nothing valid. The third one is over the limit.
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        silent.write_all(&client_hello(SNI)).await.unwrap();
+        let start = Instant::now();
+        let mut refused = TcpStream::connect(addr).await.unwrap();
+        assert!(closes(&mut refused).await, "no limit for one address");
+        assert!(start.elapsed() < limits.first_datagram);
+        assert!(closes(&mut silent).await, "a silent connection stays open");
+
+        // The client with a tunnel stays, and a closed connection makes room.
+        let next = MimicTransport::connect(addr, key).await.unwrap();
+        next.send_to(b"next", addr).await.unwrap();
+        let (n, _) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"next");
+        server.send_to(b"reply", client_addr).await.unwrap();
+        let (n, _) = client.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"reply");
     }
 }

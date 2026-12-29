@@ -9,7 +9,8 @@
 //!     `~.` **routing domain** via `resolvectl`, so resolved sends *all* queries to the tunnel
 //!     DNS (no leak to other links). Reverted per-interface with `resolvectl revert`.
 //!   * **resolv.conf** (fallback, when resolved isn't running): rewrite `/etc/resolv.conf`
-//!     directly and restore it on disconnect.
+//!     directly and restore it on disconnect. The original is kept on disk
+//!     (`/etc/resolv.conf.oxide-backup`), so that [`recover`] can restore it after a crash.
 //!
 //! The choice, the `resolvectl` argument vectors, and the file body are pure and unit-tested;
 //! applying them (running `resolvectl` / writing the file) needs root and is netns/live-tested.
@@ -19,10 +20,13 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// The first line of a file that we wrote.
+const MARKER: &str = "# Managed by oxide-vpn while the tunnel is up.\n";
 
 /// systemd-resolved's stub resolv.conf. Its presence means resolved is running and (almost
 /// always) owns `/etc/resolv.conf`, so per-link `resolvectl` is the correct tool.
@@ -51,7 +55,7 @@ pub fn detect_backend() -> DnsBackend {
 
 /// Render a `resolv.conf` body for the given nameservers.
 pub fn build_resolv_conf(servers: &[IpAddr]) -> String {
-    let mut s = String::from("# Managed by oxide-vpn while the tunnel is up.\n");
+    let mut s = String::from(MARKER);
     for ip in servers {
         s.push_str(&format!("nameserver {ip}\n"));
     }
@@ -79,13 +83,8 @@ pub fn resolvectl_revert_args(iface: &str) -> Vec<String> {
 /// A restore token: either revert the interface (resolved) or rewrite the file (resolv.conf).
 #[must_use = "hold the guard until disconnect, then call restore()"]
 pub enum DnsGuard {
-    Resolved {
-        iface: String,
-    },
-    ResolvConf {
-        path: String,
-        original: Option<Vec<u8>>,
-    },
+    Resolved { iface: String },
+    ResolvConf { path: PathBuf },
 }
 
 /// Install `servers` as the resolver for the tunnel on `iface`, returning a guard that
@@ -111,15 +110,47 @@ pub fn restore(guard: DnsGuard) {
         DnsGuard::Resolved { iface } => {
             let _ = run_resolvectl(&resolvectl_revert_args(&iface));
         }
-        DnsGuard::ResolvConf { path, original } => match original {
-            Some(bytes) => {
-                let _ = std::fs::write(&path, bytes);
+        DnsGuard::ResolvConf { path } => {
+            if let Err(e) = recover_at(&path) {
+                tracing::warn!(path = %path.display(), error = %e, "could not restore the DNS configuration");
             }
-            // There was no file before; remove ours so we don't leave a stale resolver.
-            None => {
-                let _ = std::fs::remove_file(&path);
-            }
-        },
+        }
+    }
+}
+
+/// Restore the resolver file that a crashed client left. Does nothing if there is none. The
+/// systemd-resolved settings disappear with the interface.
+pub fn recover() -> io::Result<()> {
+    recover_at(Path::new(RESOLV_CONF))
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".oxide-backup");
+    name.into()
+}
+
+fn recover_at(path: &Path) -> io::Result<()> {
+    let backup = backup_path(path);
+    let ours = std::fs::read(path).is_ok_and(|text| text.starts_with(MARKER.as_bytes()));
+    if !ours {
+        // A different program wrote the file after us, and its configuration is newer.
+        return remove_if_present(&backup);
+    }
+    match std::fs::read(&backup) {
+        // Write into the file and do not rename over it: it can be a symlink or a bind mount.
+        Ok(original) => std::fs::write(path, original)?,
+        // There was no file before.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return remove_if_present(path),
+        Err(e) => return Err(e),
+    }
+    remove_if_present(&backup)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -143,11 +174,15 @@ fn run_resolvectl(args: &[String]) -> io::Result<()> {
 /// Testable resolv.conf variant that operates on an arbitrary path.
 pub fn set_dns_at(path: impl AsRef<Path>, servers: &[IpAddr]) -> io::Result<DnsGuard> {
     let path = path.as_ref();
-    let original = std::fs::read(path).ok();
+    recover_at(path)?; // the original, not the file of a crashed client
+    match std::fs::read(path) {
+        Ok(original) => std::fs::write(backup_path(path), original)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     std::fs::write(path, build_resolv_conf(servers))?;
     Ok(DnsGuard::ResolvConf {
-        original,
-        path: path.to_string_lossy().into_owned(),
+        path: path.to_path_buf(),
     })
 }
 
@@ -198,5 +233,40 @@ mod tests {
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(after, "nameserver 192.168.1.1\n");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_crash_does_not_lose_the_original_file() {
+        let dir = std::env::temp_dir().join(format!("oxide-dns-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resolv.conf");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let tunnel = ["10.8.0.1".parse().unwrap()];
+        std::fs::write(&path, "nameserver 192.168.1.1\n").unwrap();
+
+        // Two runs that never restore, then one that does.
+        std::mem::forget(set_dns_at(&path, &tunnel).unwrap());
+        std::mem::forget(set_dns_at(&path, &tunnel).unwrap());
+        restore(set_dns_at(&path, &tunnel).unwrap());
+        assert_eq!(read(), "nameserver 192.168.1.1\n");
+
+        // `unblock` after a crash.
+        std::mem::forget(set_dns_at(&path, &tunnel).unwrap());
+        recover_at(&path).unwrap();
+        assert_eq!(read(), "nameserver 192.168.1.1\n");
+
+        // A newer file from a different program stays.
+        std::mem::forget(set_dns_at(&path, &tunnel).unwrap());
+        std::fs::write(&path, "nameserver 192.168.7.1\n").unwrap();
+        recover_at(&path).unwrap();
+        assert_eq!(read(), "nameserver 192.168.7.1\n");
+        assert!(!backup_path(&path).exists());
+
+        // No file before the tunnel, so none after it.
+        std::fs::remove_file(&path).unwrap();
+        std::mem::forget(set_dns_at(&path, &tunnel).unwrap());
+        recover_at(&path).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
