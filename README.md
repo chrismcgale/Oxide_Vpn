@@ -165,7 +165,7 @@ throughput table and the code layout.
 
 ## Tests
 
-[![CI](https://github.com/chrismcgale/Oxide_Vpn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/chrismcgale/Oxide_Vpn/actions/workflows/ci.yml)
+[![CI](https://github.com/chrismcgale/oxideVpn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/chrismcgale/oxideVpn/actions/workflows/ci.yml)
 
 `cargo test --workspace` needs no root. CI also runs live tests with the real daemons in Linux
 network namespaces. [scripts/README.md](scripts/README.md) describes each test and its limits.
