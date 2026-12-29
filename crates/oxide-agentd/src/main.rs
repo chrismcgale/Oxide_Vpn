@@ -6,6 +6,8 @@
 //!
 //! Protocol: newline-delimited JSON, one request → one response (see `common::agent`).
 
+mod access;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -33,6 +35,11 @@ struct Cli {
     /// Unix socket to listen on.
     #[arg(long, default_value = DEFAULT_SOCKET)]
     socket: PathBuf,
+    /// Group whose members can use the socket. Default: the group `oxide`, if it exists. Without
+    /// a group, only root can use it. A member can send all traffic of this host to a server of
+    /// their choice.
+    #[arg(long)]
+    socket_group: Option<String>,
     /// Where the device key is cached.
     #[arg(long, default_value = "/etc/oxide/device.key")]
     key_file: PathBuf,
@@ -88,12 +95,8 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
 
-    if let Some(dir) = cli.socket.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::remove_file(&cli.socket); // clear a stale socket
-    let listener = UnixListener::bind(&cli.socket)
-        .with_context(|| format!("binding {}", cli.socket.display()))?;
+    let group = access::socket_group(cli.socket_group.as_deref())?;
+    let listener = access::bind(&cli.socket, group)?;
     info!(socket = %cli.socket.display(), "agent listening");
 
     let state: State = Arc::new(Mutex::new(Agent::default()));
@@ -108,6 +111,17 @@ async fn main() -> Result<()> {
             // remove the kill switch.
             _ = &mut shutdown => return disconnect(&state).await,
         };
+        match access::permitted(&stream, group) {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(peer = ?stream.peer_cred(), "refused a user that is not in the socket group");
+                continue;
+            }
+            Err(e) => {
+                warn!(error = %e, "refused a connection with no credentials");
+                continue;
+            }
+        }
         let state = state.clone();
         let cli = cli.clone();
         tokio::spawn(async move {

@@ -8,6 +8,7 @@ name = "oxide-agentd"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 oxide-common = { path = "../common" }
 oxide-client-core = { path = "../client-core" }
 oxide-wg-core = { path = "../wg-core" }
