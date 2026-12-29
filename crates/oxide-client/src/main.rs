@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 
 use oxide_client_core::{
-    keep_registered, release_kill_switch, resolve_mesh, run_supervised, run_tunnel, ConnEvent,
-    ConnectRequest, MeshRequest, ReconnectPolicy, RENEW_INTERVAL,
+    keep_registered, recover_from_crash, release_kill_switch, resolve_mesh, run_supervised,
+    run_tunnel, ConnEvent, ConnectRequest, MeshRequest, ReconnectPolicy, RENEW_INTERVAL,
 };
 use oxide_common::{keys, Config, InterfaceConfig, SecretKey};
 use oxide_control_client::ControlClient;
@@ -158,6 +158,7 @@ async fn main() -> Result<()> {
                 key_file,
                 mtu,
             };
+            recover_from_crash().await;
             let resolved = resolve_mesh(&req).await?;
             // Mesh is peer-to-peer within your own devices; no kill switch (it carries
             // only mesh traffic, not your default route).

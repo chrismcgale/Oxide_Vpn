@@ -35,7 +35,7 @@ pub mod reconnect;
 pub mod split;
 #[cfg(test)]
 mod supervise_tests;
-pub use host::release_kill_switch;
+pub use host::{recover_from_crash, release_kill_switch};
 use host::{Host, HostState, SystemHost};
 pub use reconnect::{ConnEvent, ConnInfo, ReconnectPolicy, TunnelOutcome};
 
@@ -946,6 +946,8 @@ where
     // from the next selection so a "new identity" always lands on a different server).
     let mut id_gen = *new_identity.borrow();
     let mut identity_exclude: Option<String> = None;
+
+    host.recover().await;
 
     // The kill switch blocks DNS outside the tunnel, so find the control plane first and use
     // the same addresses for the whole session.

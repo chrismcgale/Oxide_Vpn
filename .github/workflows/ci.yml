@@ -56,14 +56,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install networking tools
         run: sudo apt-get update && sudo apt-get install -y nftables iproute2
-      - name: Routes, kill switch and teardown in a private network namespace
+      - name: Routes, kill switch, DNS and teardown in private namespaces
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -nm
         run: cargo test -p oxide-client-core --test live -- --ignored --test-threads=1
-      - name: Reconnect through the agent in a private network namespace
+      - name: Reconnect through the agent in private namespaces
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
-        run: cargo test -p oxide-agentd --test live -- --ignored
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -nm
+        run: cargo test -p oxide-agentd --test live -- --ignored --test-threads=1
 
       - name: NAT rules of the server in a private network namespace
         env:

@@ -101,8 +101,11 @@ The project page on the portfolio site is
 *Diagram. With `--kill-switch`, the rules stay active in all states in the grey area.*
 
 A deliberate disconnect removes the kill switch: Ctrl-C, SIGTERM, or a disconnect in the TUI.
-After a crash it stays, and `sudo oxide-client unblock` removes it. This also restores the routes
-and the DNS configuration.
+After a crash it stays, and `sudo oxide-client unblock` removes it.
+
+A crash without the kill switch can also stop your connection: `/etc/resolv.conf` can keep the DNS
+address of the tunnel. The next `connect` restores the routes and the DNS configuration. To restore
+them without a new connection, use `sudo oxide-client unblock`.
 
 ### Control plane
 

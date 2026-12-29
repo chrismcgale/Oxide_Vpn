@@ -1,13 +1,16 @@
-//! The real `oxide-agentd` in a private network namespace: a reconnect must get the interface.
+//! The real `oxide-agentd` in private network and mount namespaces.
 //!
 //! ```text
-//! unshare -Urn cargo test -p oxide-agentd --test live -- --ignored
+//! unshare -Urnm cargo test -p oxide-agentd --test live -- --ignored --test-threads=1
 //! ```
 #![cfg(target_os = "linux")]
 
+#[path = "../../client-core/tests/common/private_dns.rs"]
+mod private_dns;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,8 +19,28 @@ use oxide_common::keys;
 use oxide_control_client::ControlClient;
 use oxide_control_plane::{add_server, db, serve, AppState, NewServer};
 
-/// Kills the agent also if the test fails.
+/// Kills the agent also if the test fails. There is no cleanup, so this is also a crash.
 struct Agent(Child);
+
+impl Agent {
+    fn start(dir: &Path, args: &[&str]) -> (Self, PathBuf) {
+        let socket = dir.join("agent.sock");
+        let _ = std::fs::remove_file(&socket);
+        let agent = Command::new(env!("CARGO_BIN_EXE_oxide-agentd"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--key-file")
+            .arg(dir.join("device.key"))
+            .args(args)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        while !socket.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (Agent(agent), socket)
+    }
+}
 
 impl Drop for Agent {
     fn drop(&mut self) {
@@ -61,28 +84,28 @@ fn wait_for_engine(socket: &Path) -> String {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "changes routes; run in a private network namespace"]
-async fn a_new_identity_gets_the_interface_again() {
+/// A default route with no host behind it.
+fn underlay() {
     let links = Command::new("ip").args(["-o", "link"]).output().unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&links.stdout).lines().count(),
-        1,
-        "run this test in a new network namespace (see the top of the file)"
-    );
+    for link in String::from_utf8_lossy(&links.stdout).lines() {
+        let name = link.split([':', '@']).nth(1).unwrap().trim();
+        assert!(
+            ["lo", "veth0", "veth1"].contains(&name),
+            "found {name}: run this test in a new network namespace (see the top of the file)"
+        );
+    }
     let setup = "ip link set lo up
+        if ip link show veth0 >/dev/null 2>&1; then ip link del veth0; fi
         ip link add veth0 type veth peer name veth1
         ip addr add 192.0.2.2/24 dev veth0
         ip link set veth0 up; ip link set veth1 up
         ip route add default via 192.0.2.1";
-    assert!(Command::new("sh")
-        .args(["-ec", setup])
-        .status()
-        .unwrap()
-        .success());
+    let status = Command::new("sh").args(["-ec", setup]).status().unwrap();
+    assert!(status.success());
+}
 
-    let dir = std::env::temp_dir().join(format!("oxide-agent-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// A control plane with two servers that do not answer. Returns its port and an account.
+async fn control_plane(dir: &Path) -> (u16, String) {
     let pool = db::connect(&dir.join("cp.db").to_string_lossy())
         .await
         .unwrap();
@@ -108,35 +131,42 @@ async fn a_new_identity_gets_the_interface_again() {
         add_server(&pool, server).await.unwrap();
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { serve(listener, AppState::new(pool)).await.unwrap() });
-    let account = ControlClient::new(&url).create_account().await.unwrap();
+    let account = ControlClient::new(&format!("http://127.0.0.1:{port}"))
+        .create_account()
+        .await
+        .unwrap();
+    (port, account)
+}
 
-    let socket = dir.join("agent.sock");
-    let _agent = Agent(
-        Command::new(env!("CARGO_BIN_EXE_oxide-agentd"))
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--key-file")
-            .arg(dir.join("device.key"))
-            .arg("--keep-system-dns") // `/etc` is not in the private namespace
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    while !socket.exists() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let connect = AgentRequest::Connect {
-        control_plane: url,
-        account,
+fn connect(socket: &Path, control_plane: &str, account: &str, kill_switch: bool) {
+    let request = AgentRequest::Connect {
+        control_plane: control_plane.into(),
+        account: account.into(),
         server: None,
         exit: None,
         country: None,
-        kill_switch: false,
+        kill_switch,
     };
-    assert!(matches!(ask(&socket, &connect), AgentResponse::Ok));
+    let answer = ask(socket, &request);
+    assert!(matches!(answer, AgentResponse::Ok), "{answer:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes routes; run in a private network namespace"]
+async fn a_new_identity_gets_the_interface_again() {
+    underlay();
+    let dir = std::env::temp_dir().join(format!("oxide-agent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (port, account) = control_plane(&dir).await;
+    let (_agent, socket) = Agent::start(&dir, &["--keep-system-dns"]);
+    connect(
+        &socket,
+        &format!("http://127.0.0.1:{port}"),
+        &account,
+        false,
+    );
     let first = wait_for_engine(&socket);
 
     // Status requests during the change must not keep the old interface either.
@@ -152,4 +182,32 @@ async fn a_new_identity_gets_the_interface_again() {
     let second = wait_for_engine(&socket);
     assert_ne!(first, second);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The agent stops with no cleanup, so `resolv.conf` has the address of the tunnel DNS. The next
+/// agent must find a control plane that has a name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes routes and /etc; run in private network and mount namespaces"]
+async fn a_crash_of_the_agent_does_not_stop_the_lookup_of_the_control_plane() {
+    underlay();
+    let dir = std::env::temp_dir().join("oxide-agent-dns");
+    private_dns::start(&dir);
+    let (port, account) = control_plane(&dir).await;
+    let url = format!("http://{}:{port}", private_dns::NAME);
+
+    let (agent, socket) = Agent::start(&dir, &[]);
+    connect(&socket, &url, &account, false);
+    wait_for_engine(&socket);
+    let resolv_conf = || std::fs::read_to_string(private_dns::RESOLV_CONF).unwrap();
+    let end = Instant::now() + Duration::from_secs(8);
+    while !resolv_conf().contains("nameserver 10.8.") {
+        assert!(Instant::now() < end, "no tunnel DNS");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(agent);
+
+    // With the kill switch, the agent itself finds the control plane before it answers.
+    let (_agent, socket) = Agent::start(&dir, &[]);
+    connect(&socket, &url, &account, true);
+    wait_for_engine(&socket);
 }

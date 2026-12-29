@@ -69,6 +69,8 @@ impl ScriptedHost {
 }
 
 impl Host for ScriptedHost {
+    async fn recover(&self) {}
+
     fn arm(&self, endpoints: &[PermittedEndpoint]) -> std::io::Result<()> {
         self.calls
             .lock()

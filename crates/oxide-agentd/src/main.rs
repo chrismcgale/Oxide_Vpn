@@ -22,7 +22,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use oxide_client_core::{
-    release_kill_switch, run_supervised, ConnEvent, ConnectRequest, ReconnectPolicy,
+    recover_from_crash, release_kill_switch, run_supervised, ConnEvent, ConnectRequest,
+    ReconnectPolicy,
 };
 use oxide_common::agent::{AgentRequest, AgentResponse, ConnPhase, TunnelStatus, DEFAULT_SOCKET};
 use oxide_control_client::ControlClient;
@@ -271,6 +272,7 @@ async fn connect(state: &State, mut req: ConnectRequest, kill_switch: bool) -> R
         req.control_plane_addrs = match known {
             Some(addrs) => addrs,
             None => {
+                recover_from_crash().await;
                 tokio::time::timeout(RESOLVE_TIMEOUT, ControlClient::resolve(&req.control_plane))
                     .await
                     .context("DNS did not answer")
