@@ -213,3 +213,9 @@ The config templates are in `configs/`. The operations runbook is
 | `daita` | Fixed-size cells at a shaped rate. |
 | `pq` | Post-quantum key agreement. |
 | `seccomp`, `attest` | The filter for disk writes, and signed build manifests. |
+
+## Licence
+
+Copyright (C) 2026 Chris McGale.
+
+Oxide VPN is free software under the GNU Affero General Public License, version 3 or later. See [LICENSE](LICENSE). If you change it and let users use it through a network, you must offer them your source code.
