@@ -1439,6 +1439,190 @@ async fn an_unauthenticated_datagram_does_not_move_an_endpoint() {
     assert_eq!(got, [3]);
 }
 
+/// A cookie reply that is correct also does not move an endpoint. To make one, a person needs only
+/// the public key of the server and a recorded initiation.
+#[tokio::test]
+async fn a_correct_cookie_reply_does_not_move_an_endpoint() {
+    use boringtun::noise::{rate_limiter::RateLimiter, TunnResult};
+    let (server_priv, client_priv) = (generate_secret(), generate_secret());
+    let server_pub = public_from_secret(&server_priv);
+    // This socket has the address of the server. It records the messages and does not answer.
+    let server = loopback().await;
+    let client_udp = loopback().await;
+    let client_addr = client_udp.local_addr().unwrap();
+    let (client_tun, client_inject, _client_capture) = MockTun::pair();
+    let client = Engine::build(
+        &client_priv,
+        vec![params(
+            server_pub,
+            Some(server.local_addr().unwrap()),
+            "10.8.0.0/24",
+        )],
+        Transport::plain(client_udp),
+        client_tun,
+    );
+    tokio::spawn(client.run());
+    client_inject
+        .send(ipv4_packet(
+            Ipv4Addr::new(10, 8, 0, 2),
+            Ipv4Addr::new(10, 8, 0, 1),
+            b"up",
+        ))
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let mut initiation = async || {
+        let received = server.recv_from(&mut buf);
+        let (n, _) = tokio::time::timeout(Duration::from_secs(10), received)
+            .await
+            .expect("the handshake went to the attacker")
+            .unwrap();
+        assert_eq!((n, buf[0]), (148, 1), "not a handshake initiation");
+        buf[..n].to_vec()
+    };
+    let recorded = initiation().await;
+    let no_cookie = [0u8; 16];
+    assert_eq!(recorded[132..], no_cookie);
+
+    let attacker = loopback().await;
+    // The limit is 0, so each handshake gets a cookie.
+    let limiter = RateLimiter::new(&boringtun::x25519::PublicKey::from(server_pub.0), 0);
+    let mut out = [0u8; 256];
+    let Err(TunnResult::WriteToNetwork(cookie)) =
+        limiter.verify_packet(Some(client_addr.ip()), &recorded, &mut out)
+    else {
+        panic!("no cookie reply");
+    };
+    attacker.send_to(cookie, client_addr).await.unwrap();
+
+    // The client tries again after 5 s. The second MAC shows that it accepted the cookie.
+    let next = initiation().await;
+    assert_ne!(next[132..], no_cookie, "the cookie was not correct");
+}
+
+/// A PSK rotation makes a new `Tunn`, which does not know the old handshakes. A restart has the
+/// same effect.
+#[tokio::test]
+async fn a_recorded_initiation_does_not_move_an_endpoint_after_a_rotation() {
+    use boringtun::noise::{Tunn, TunnResult};
+    let (server_priv, client_priv) = (generate_secret(), generate_secret());
+    let server_udp = loopback().await;
+    let server_addr = server_udp.local_addr().unwrap();
+    let (server_tun, server_inject, _server_capture) = MockTun::pair();
+    let peer = params(public_from_secret(&client_priv), None, "10.8.0.2/32");
+    let server = Engine::build(
+        &server_priv,
+        vec![peer.clone()],
+        Transport::plain(server_udp),
+        server_tun,
+    );
+    let handle = server.handle();
+    tokio::spawn(server.run());
+
+    let client = loopback().await;
+    let mut tunn = Tunn::new(
+        boringtun::x25519::StaticSecret::from(*client_priv.as_bytes()),
+        boringtun::x25519::PublicKey::from(public_from_secret(&server_priv).0),
+        None,
+        None,
+        1,
+        None,
+    );
+    let (mut raw, mut out) = ([0u8; 2048], [0u8; 2048]);
+    let TunnResult::WriteToNetwork(initiation) = tunn.format_handshake_initiation(&mut out, false)
+    else {
+        panic!("no initiation");
+    };
+    let recorded = initiation.to_vec();
+    client.send_to(&recorded, server_addr).await.unwrap();
+    let (n, _) = client.recv_from(&mut raw).await.unwrap();
+    // The answer to the handshake response is a keepalive, the first message on the session.
+    let TunnResult::WriteToNetwork(keepalive) = tunn.decapsulate(None, &raw[..n], &mut out) else {
+        panic!("no session");
+    };
+    client.send_to(keepalive, server_addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    handle.rotate_psk(PeerParams {
+        preshared_key: Some([7; 32]),
+        ..peer
+    });
+    let attacker = loopback().await;
+    attacker.send_to(&recorded, server_addr).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(2), attacker.recv_from(&mut raw)).await;
+    answer.expect("the server refused the initiation").unwrap();
+    assert_eq!(raw[0], 2, "not a handshake response");
+
+    let packet = ipv4_packet(
+        Ipv4Addr::new(10, 8, 0, 1),
+        Ipv4Addr::new(10, 8, 0, 2),
+        b"down",
+    );
+    server_inject.send(packet.clone()).unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut raw)).await;
+    let (n, _) = received.expect("the traffic went to the attacker").unwrap();
+    let TunnResult::WriteToTunnelV4(got, _) = tunn.decapsulate(None, &raw[..n], &mut out) else {
+        panic!("not a packet of the session");
+    };
+    assert_eq!(got, packet);
+}
+
+/// Each transport adds its own headers to a WireGuard datagram, and its buffers must have room for
+/// them.
+#[tokio::test]
+async fn each_transport_carries_a_packet_of_the_maximum_mtu() {
+    let key = [0x55; 32];
+    for name in ["plain", "obfs", "quic", "mimic"] {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let (server, server_addr, client) = if name == "mimic" {
+            let server = MimicTransport::bind(any, key).await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let client = MimicTransport::connect(addr, key).await.unwrap();
+            (Transport::mimic(server), addr, Transport::mimic(client))
+        } else {
+            let wrap = |socket| match name {
+                "plain" => Transport::plain(socket),
+                "obfs" => Transport::obfuscated(socket, key),
+                _ => Transport::quic_mimic(socket, key),
+            };
+            let server = loopback().await;
+            // All the traffic goes through a multihop relay.
+            let relay = loopback().await;
+            let relay_addr = relay.local_addr().unwrap();
+            tokio::spawn(oxide_relay::Relay::new(relay, server.local_addr().unwrap()).run());
+            (wrap(server), relay_addr, wrap(loopback().await))
+        };
+        let (server_priv, client_priv) = (generate_secret(), generate_secret());
+        let (server_tun, server_inject, mut server_capture) = MockTun::pair();
+        let (client_tun, client_inject, mut client_capture) = MockTun::pair();
+        let server_peer = params(public_from_secret(&client_priv), None, "10.8.0.2/32");
+        let client_peer = params(
+            public_from_secret(&server_priv),
+            Some(server_addr),
+            "10.8.0.0/24",
+        );
+        let server = Engine::build(&server_priv, vec![server_peer], server, server_tun);
+        let client = Engine::build(&client_priv, vec![client_peer], client, client_tun);
+        tokio::spawn(server.run());
+        tokio::spawn(client.run());
+
+        let (inside, outside) = (Ipv4Addr::new(10, 8, 0, 1), Ipv4Addr::new(10, 8, 0, 2));
+        let full = |src, dst| {
+            let headers = ipv4_packet(src, dst, b"").len();
+            ipv4_packet(src, dst, &vec![7; oxide_wg_core::MAX_MTU - headers])
+        };
+        for (inject, capture, packet) in [
+            (&client_inject, &mut server_capture, full(outside, inside)),
+            (&server_inject, &mut client_capture, full(inside, outside)),
+        ] {
+            assert_eq!(packet.len(), oxide_wg_core::MAX_MTU);
+            inject.send(packet.clone()).unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(4), capture.recv()).await;
+            let received = received.unwrap_or_else(|_| panic!("{name} lost the packet"));
+            assert_eq!(received, Some(packet), "{name}");
+        }
+    }
+}
+
 /// One handshake costs one unit of the limit and one decryption, for each number of peers.
 #[tokio::test]
 async fn a_handshake_does_not_cost_more_with_many_peers() {
