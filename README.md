@@ -13,7 +13,7 @@ Mullvad and NordLynx. Linux is the primary platform.
 *The real `oxide-tui` with the agent and three servers in network namespaces, at 2.5x speed. The
 keys are below the screen. The delays to the servers are simulated.*
 
-The size is approximately 24,000 lines of Rust in 21 crates, with 238 tests that need no root.
+The size is approximately 24,500 lines of Rust in 21 crates, with 246 tests that need no root.
 Oxide has no independent security audit. Do not use it to protect a person at risk.
 [THREAT_MODEL.md](THREAT_MODEL.md) says what it protects, from whom, and what it stores.
 
@@ -101,7 +101,8 @@ The project page on the portfolio site is
 *Diagram. With `--kill-switch`, the rules stay active in all states in the grey area.*
 
 A deliberate disconnect removes the kill switch: Ctrl-C, SIGTERM, or a disconnect in the TUI.
-After a crash it stays, and `sudo oxide-client unblock` removes it.
+After a crash it stays, and `sudo oxide-client unblock` removes it. It also blocks DNS. Thus, if the
+control plane has a name, use `unblock` before you connect again.
 
 A crash without the kill switch can also stop your connection: `/etc/resolv.conf` can keep the DNS
 address of the tunnel. The next `connect` restores the routes and the DNS configuration. To restore
