@@ -67,8 +67,9 @@ An application can protect its plaintext after the exit with TLS or a similar pr
   packets to the permitted server and control-plane ports.
 - **Secrets in arguments.** `manifest --key` and `--admin-token` are visible to other local users
   in `/proc`. `OXIDE_ADMIN_TOKEN` avoids this for the token.
-- **Denial of service.** The server limits handshakes and the control plane limits requests by
-  address. There is no other protection.
+- **Denial of service.** The server limits handshakes. The control plane limits requests and new
+  accounts by address, and the devices of each account. A person with many addresses can still make
+  many accounts and use all the tunnel addresses of a server. There is no other protection.
 
 ## The kill switch and a disconnect
 
@@ -89,10 +90,10 @@ machines or a hotspot can use only the tunnel interface.
 | Where | Data | Protection |
 |-------|------|------------|
 | Control plane: accounts | Account number, creation time | Clear text in the database. SQLite mode 0600. |
-| Control plane: devices | Account number, public key, current server, tunnel address, post-quantum ciphertext, creation time | Same. A move to another server replaces the row. Rows are never deleted. |
-| Control plane: mesh | Account number, public key, mesh address, **real endpoint**, creation time | Same |
+| Control plane: devices | Account number, public key, current server, tunnel address, post-quantum ciphertext, creation time, day of last use | Same. A move to another server replaces the row. The row goes away after 30 days with no use, after a "new identity", or with `oxide-client remove-devices`. |
+| Control plane: mesh | Account number, public key, mesh address, **real endpoint**, creation time, day of last use | Same. It goes away after 30 days with no use. |
 | Control plane: servers | Keys and endpoints, tokens, obfuscation keys, byte totals | Same |
-| Control plane: memory | Source addresses, for the rate limit | Not on disk. Entries stay until a restart. |
+| Control plane: memory | Source addresses, for the rate limits | Not on disk. An entry goes away with the first request after its time window (one minute, or one hour for a new account). |
 | Server | Peers and endpoints | Memory only. The config file has the server's secrets, mode 0600. |
 | Server log | At the default level, an entry relay writes the client address if it cannot forward a packet. At `debug`, peer keys and addresses. | Standard output. The host can store it. |
 | Client | Device key | File, mode 0600 |

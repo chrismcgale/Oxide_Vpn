@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use oxide_common::account::is_valid_account_number;
 use oxide_common::keys::{generate_secret, public_from_secret};
 use oxide_control_client::ControlClient;
-use oxide_control_plane::{add_server, app, db, serve, AppState, NewServer};
+use oxide_control_plane::{
+    add_server, app, db, purge_idle_devices, serve, AppState, Limits, NewServer, DEVICE_IDLE_SECS,
+};
 
 /// A heartbeat carrying just load + bandwidth (DAITA/demux counters default to 0).
 fn hb(active_peers: u32, tx_bytes: u64, rx_bytes: u64) -> oxide_common::api::HeartbeatRequest {
@@ -1021,4 +1023,193 @@ async fn concurrent_moves_get_distinct_ips() {
     }
     assert!(cc.fetch_peers("a", &token_a).await.unwrap().is_empty());
     assert_eq!(cc.fetch_peers("b", &token_b).await.unwrap().len(), 12);
+}
+
+/// One person must not be able to use all the addresses of a server.
+#[tokio::test]
+async fn an_account_has_a_maximum_number_of_devices() {
+    let (cc, _) = three_servers().await;
+    let account = cc.create_account().await.unwrap();
+    let key = || public_from_secret(&generate_secret());
+
+    let mut devices = Vec::new();
+    let refused = loop {
+        let device = key();
+        match cc.register_device(&account, device, "a", None).await {
+            Ok(_) => devices.push(device),
+            Err(e) => break e,
+        }
+        assert!(devices.len() < 253, "one account used all the addresses");
+    };
+    assert_eq!(devices.len(), Limits::default().devices as usize);
+    assert!(refused.to_string().contains("409"), "{refused}");
+
+    // A known device can still register and move, and other accounts are not affected.
+    cc.register_device(&account, devices[0], "b", None)
+        .await
+        .unwrap();
+    let other = cc.create_account().await.unwrap();
+    cc.register_device(&other, key(), "a", None).await.unwrap();
+
+    // Another account cannot remove the device. The owner can, and then has room for a new one.
+    assert_eq!(
+        cc.remove_devices(&other, Some(devices[1])).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        cc.remove_devices(&account, Some(devices[1])).await.unwrap(),
+        1
+    );
+    cc.register_device(&account, key(), "a", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        cc.remove_devices(&account, None).await.unwrap(),
+        u64::from(Limits::default().devices)
+    );
+
+    for _ in 0..Limits::default().mesh_devices {
+        cc.mesh_register(&account, key(), "192.0.2.1:51820")
+            .await
+            .unwrap();
+    }
+    let refused = cc.mesh_register(&account, key(), "192.0.2.1:51820").await;
+    assert!(refused.unwrap_err().to_string().contains("409"));
+}
+
+#[tokio::test]
+async fn an_idle_device_goes_away_and_a_renewed_device_stays() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let server_key = public_from_secret(&generate_secret()).to_base64();
+    let token = add_server(&pool, plain_server("a", &server_key, "10.1.0.0/24"))
+        .await
+        .unwrap();
+    let url = serve_state(AppState::new(pool.clone())).await;
+    let cc = ControlClient::new(&url);
+    let account = cc.create_account().await.unwrap();
+    let [idle, renewed] = [(); 2].map(|()| public_from_secret(&generate_secret()));
+    for device in [idle, renewed] {
+        cc.register_device(&account, device, "a", Some("cipher"))
+            .await
+            .unwrap();
+        cc.mesh_register(&account, device, "192.0.2.1:51820")
+            .await
+            .unwrap();
+    }
+
+    let now = db::now_unix();
+    assert_eq!(purge_idle_devices(&pool, now).await.unwrap(), 0);
+    // Both devices were last used 31 days ago. One of them then renews.
+    for table in ["devices", "mesh_devices"] {
+        let old = db::Val::from(now - DEVICE_IDLE_SECS - 24 * 3600);
+        pool.execute(&format!("UPDATE {table} SET last_seen = ?"), &[old])
+            .await
+            .unwrap();
+    }
+    cc.renew_device(&account, renewed).await.unwrap();
+    assert_eq!(purge_idle_devices(&pool, now).await.unwrap(), 2);
+
+    let peers = cc.fetch_peers("a", &token).await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].public_key, renewed);
+    assert_eq!(peers[0].pq_ciphertext.as_deref(), Some("cipher"));
+    let gone = cc.renew_device(&account, idle).await.unwrap_err();
+    assert!(gone.to_string().contains("404"), "{gone}");
+
+    // The database keeps the day of the last use, not the time.
+    let seen = pool
+        .scalar_i64("SELECT last_seen FROM devices", &[])
+        .await
+        .unwrap();
+    assert_eq!(seen % (24 * 3600), 0);
+}
+
+/// A database from a version with no `last_seen`: its devices are not idle at the first start.
+#[tokio::test]
+async fn an_upgrade_does_not_remove_devices() {
+    let path = temp_db_path();
+    let pool = db::connect(&path).await.unwrap();
+    for sql in [
+        "INSERT INTO accounts (number, created_at) VALUES ('1', 1)",
+        "INSERT INTO mesh_devices (account_number, public_key, mesh_ip, endpoint, created_at)
+         VALUES ('1', 'k', '100.64.0.1', '192.0.2.1:1', 1)",
+        "ALTER TABLE mesh_devices DROP COLUMN last_seen",
+    ] {
+        pool.execute(sql, &[]).await.unwrap();
+    }
+    let pool = db::connect(&path).await.unwrap();
+    assert_eq!(purge_idle_devices(&pool, db::now_unix()).await.unwrap(), 0);
+    let later = db::now_unix() + DEVICE_IDLE_SECS + 2 * 24 * 3600;
+    assert_eq!(purge_idle_devices(&pool, later).await.unwrap(), 1);
+}
+
+/// All requests come through one proxy, as with the recommended TLS proxy.
+#[tokio::test]
+async fn servers_and_clients_do_not_share_one_rate_limit() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let server_key = public_from_secret(&generate_secret()).to_base64();
+    let token = add_server(&pool, plain_server("a", &server_key, "10.1.0.0/24"))
+        .await
+        .unwrap();
+    let state = AppState::new(pool).with_trusted_proxies(vec!["127.0.0.1/32".parse().unwrap()]);
+    let url = serve_state(state).await;
+    let http = reqwest::Client::new();
+    let get = |client: &'static str| {
+        let request = http
+            .get(format!("{url}/version"))
+            .header("x-forwarded-for", format!("192.0.2.200, {client}"));
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+
+    let mut last = 200;
+    for _ in 0..100 {
+        last = get("203.0.113.1").await;
+    }
+    assert_eq!(last, 429, "one client has a limit");
+    assert_eq!(
+        get("203.0.113.2").await,
+        200,
+        "another client is not affected"
+    );
+
+    // No `X-Forwarded-For`: a server on the same host. Its requests have no limit.
+    let cc = ControlClient::new(&url);
+    for _ in 0..100 {
+        cc.fetch_peers("a", &token).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_address_cannot_make_many_accounts() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let cc = ControlClient::new(&serve_state(AppState::new(pool)).await);
+    for _ in 0..Limits::default().accounts_per_hour {
+        cc.create_account().await.unwrap();
+    }
+    let refused = cc.create_account().await.unwrap_err();
+    assert!(refused.to_string().contains("429"), "{refused}");
+}
+
+fn plain_server<'a>(id: &'a str, public_key: &'a str, cidr: &str) -> NewServer<'a> {
+    NewServer {
+        id,
+        public_key,
+        endpoint: "203.0.113.1:51820",
+        cidr: cidr.parse().unwrap(),
+        country: None,
+        city: None,
+        capacity: 0,
+        dns: None,
+        obfuscation_key: None,
+        pq_public_key: None,
+        transport: None,
+        daita: false,
+    }
+}
+
+async fn serve_state(state: AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { serve(listener, state).await.unwrap() });
+    format!("http://{addr}")
 }

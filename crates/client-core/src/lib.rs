@@ -826,6 +826,52 @@ async fn rekey_loop(
     }
 }
 
+/// How often a connected client tells the control plane that it still uses its device. The control
+/// plane removes a device after 30 days with no use.
+pub const RENEW_INTERVAL: Duration = Duration::from_secs(12 * 3600);
+
+/// Renew the registration of a VPN or mesh device for as long as the caller polls this future.
+/// If the device is gone, the server drops the peer and the supervisor registers it again.
+pub async fn keep_registered(
+    control_plane: &str,
+    addrs: &[SocketAddr],
+    account: &str,
+    device: PublicKey,
+    interval: Duration,
+) {
+    let account = account.replace(' ', "");
+    let cc = match ControlClient::pinned(control_plane, addrs) {
+        Ok(cc) => cc,
+        Err(e) => {
+            warn!(error = %e, "no control-plane client; the registration will not renew");
+            return std::future::pending().await;
+        }
+    };
+    let mut tick = tokio::time::interval(interval);
+    tick.tick().await; // the registration is new, so skip the immediate tick
+    loop {
+        tick.tick().await;
+        if let Err(e) = cc.renew_device(&account, device).await {
+            warn!(error = %format!("{e:#}"), "could not renew the device registration");
+        }
+    }
+}
+
+/// Remove the device of the identity that the user left, so that it does not hold an address and
+/// one of the devices of the account. If this fails, the control plane removes it later as idle.
+async fn remove_device(req: &ConnectRequest, device: PublicKey) {
+    let remove = async {
+        let cc = ControlClient::pinned(&req.control_plane, &req.control_plane_addrs)?;
+        cc.remove_devices(&req.account.replace(' ', ""), Some(device))
+            .await
+    };
+    match tokio::time::timeout(Duration::from_secs(5), remove).await {
+        Ok(Ok(_)) => info!("removed the device of the old identity"),
+        Ok(Err(e)) => warn!(error = %format!("{e:#}"), "could not remove the old device"),
+        Err(_) => warn!("could not remove the old device: no answer in time"),
+    }
+}
+
 /// Run an **always-on** connection: resolve → tunnel → (on link death) re-select a
 /// different server and reconnect, with capped backoff, until `stop` fires. This is the
 /// classic-VPN reliability loop — it survives server death and network changes.
@@ -1010,16 +1056,23 @@ where
             teardown,
             on_ready_attempt,
         );
-        let result = match (rekey_ctx, req.rekey_interval) {
-            (Some(ctx), Some(interval)) => {
-                tokio::select! {
-                    r = tunnel => r,
-                    _ = rekey_loop(ctx, handle_rx, interval) => {
-                        unreachable!("rekey loop runs until the tunnel future cancels it")
-                    }
-                }
+        let rekey = async {
+            match (rekey_ctx, req.rekey_interval) {
+                (Some(ctx), Some(interval)) => rekey_loop(ctx, handle_rx, interval).await,
+                _ => std::future::pending().await,
             }
-            _ => tunnel.await,
+        };
+        let device = keys::public_from_secret(&resolved.iface.private_key);
+        let result = tokio::select! {
+            r = tunnel => r,
+            () = rekey => unreachable!("the rekey loop does not end"),
+            () = keep_registered(
+                &req.control_plane,
+                &req.control_plane_addrs,
+                &req.account,
+                device,
+                RENEW_INTERVAL,
+            ) => unreachable!("the renewal loop does not end"),
         };
         let outcome = match result {
             Ok(outcome) => outcome,
@@ -1052,6 +1105,7 @@ where
                     break;
                 }
                 id_gen = gen;
+                let old_device = keys::public_from_secret(&resolved.iface.private_key);
                 // Do not connect with the old key: the user asked for a new identity.
                 let left = (!server.is_empty()).then_some(server.as_str());
                 let excl = loop {
@@ -1067,6 +1121,10 @@ where
                         }
                     }
                 };
+                tokio::select! {
+                    _ = reconnect::stopped(stop.clone()) => {}
+                    () = remove_device(&req, old_device) => {}
+                }
                 identity_exclude = excl.into_iter().next();
                 attempt = 0;
                 on_event(ConnEvent::NewIdentity);
@@ -1127,8 +1185,8 @@ pub fn rotate_device_key(path: &Path) -> Result<SecretKey> {
 /// Perform a "new identity": rotate the device key (see [`rotate_device_key`]) and return the
 /// new key together with the exclude set that forces the *next* server selection onto a
 /// different exit than `current_server`. Only the just-left server is excluded, so repeated
-/// switches can't exhaust the pool. A fresh key means the new device registers as unrelated
-/// to the old one — Tor-style "new circuit" unlinkability.
+/// switches can't exhaust the pool. An observer of the tunnels cannot link the new key to the old
+/// key. The control plane can: the two devices are in the same account.
 pub fn rotate_identity(
     key_file: &Path,
     current_server: Option<&str>,

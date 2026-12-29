@@ -29,3 +29,4 @@ base64 = "0.22"
 
 [dev-dependencies]
 oxide-control-client = { path = "../control-client" }
+reqwest.workspace = true

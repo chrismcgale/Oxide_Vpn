@@ -10,7 +10,9 @@ use ipnet::IpNet;
 use tracing::info;
 
 use oxide_common::account::format_grouped;
-use oxide_control_plane::{add_server, db, rotate_server_token, serve, AppState, NewServer};
+use oxide_control_plane::{
+    add_server, db, rotate_server_token, serve, AppState, Limits, NewServer,
+};
 
 #[derive(Parser)]
 #[command(name = "oxide-control-plane", about = "Oxide VPN control plane")]
@@ -36,6 +38,19 @@ enum Cmd {
         /// token. Also read from `OXIDE_ADMIN_TOKEN`. Omit to disable the admin API.
         #[arg(long, env = "OXIDE_ADMIN_TOKEN")]
         admin_token: Option<String>,
+        /// Address or CIDR of a reverse proxy. Its `X-Forwarded-For` header then gives the client
+        /// address for the rate limits. Repeat the option for more proxies.
+        #[arg(long, value_name = "IP|CIDR", value_parser = parse_proxy)]
+        trusted_proxy: Vec<IpNet>,
+        /// Maximum number of VPN devices of one account.
+        #[arg(long, default_value_t = Limits::default().devices)]
+        max_devices: u32,
+        /// Maximum number of mesh devices of one account.
+        #[arg(long, default_value_t = Limits::default().mesh_devices)]
+        max_mesh_devices: u32,
+        /// Maximum number of new accounts from one client address in one hour.
+        #[arg(long, default_value_t = Limits::default().accounts_per_hour)]
+        max_accounts_per_hour: u32,
     },
     /// Register a VPN server node and print its auth token.
     AddServer {
@@ -86,6 +101,12 @@ enum Cmd {
     NewAccount,
 }
 
+fn parse_proxy(s: &str) -> Result<IpNet, String> {
+    s.parse::<IpNet>()
+        .or_else(|_| s.parse::<std::net::IpAddr>().map(IpNet::from))
+        .map_err(|_| "want an IP address or a CIDR".into())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -101,9 +122,20 @@ async fn main() -> Result<()> {
         Cmd::Serve {
             listen,
             admin_token,
+            trusted_proxy,
+            max_devices,
+            max_mesh_devices,
+            max_accounts_per_hour,
         } => {
             let admin_on = admin_token.is_some();
-            let state = AppState::new(pool).with_admin_token(admin_token);
+            let state = AppState::new(pool)
+                .with_admin_token(admin_token)
+                .with_trusted_proxies(trusted_proxy)
+                .with_limits(Limits {
+                    devices: max_devices,
+                    mesh_devices: max_mesh_devices,
+                    accounts_per_hour: max_accounts_per_hour,
+                });
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
                 .with_context(|| format!("binding {listen}"))?;

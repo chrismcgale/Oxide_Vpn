@@ -1810,6 +1810,7 @@ dependencies = [
  "oxide-common",
  "oxide-control-client",
  "rand_core 0.6.4",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

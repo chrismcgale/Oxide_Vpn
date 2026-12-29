@@ -202,6 +202,24 @@ pub struct RelayListResponse {
     pub relays: Vec<RelayEntry>,
 }
 
+/// Tell the control plane that the client still uses this device (VPN or mesh).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenewDeviceRequest {
+    pub public_key: PublicKey,
+}
+
+/// Remove one device of the account, or all of them if there is no key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveDevicesRequest {
+    #[serde(default)]
+    pub public_key: Option<PublicKey>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveDevicesResponse {
+    pub removed: u64,
+}
+
 /// Register this device into the account's private mesh (a Tailscale-style overlay of
 /// the user's own devices), reporting where it's reachable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
