@@ -10,11 +10,12 @@
 pub mod db;
 pub mod error;
 pub mod ip_alloc;
+mod limit;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
@@ -36,13 +37,14 @@ use oxide_common::api::{
     AdminServersResponse, ApiError, CreateAccountResponse, HeartbeatRequest, MeshListResponse,
     MeshPeer, MeshRegisterRequest, MeshRegisterResponse, MultihopRegisterRequest, PeerEntry,
     PeerListResponse, RegisterDeviceRequest, RegisterDeviceResponse, RelayEntry, RelayListResponse,
-    RotateTokenResponse, ServerConnection, ServerInfo, ServerListResponse, VersionResponse,
-    API_VERSION,
+    RemoveDevicesRequest, RemoveDevicesResponse, RenewDeviceRequest, RotateTokenResponse,
+    ServerConnection, ServerInfo, ServerListResponse, VersionResponse, API_VERSION,
 };
 use oxide_common::PublicKey;
 
 use db::{Db, DbRow, Val};
 use error::{ApiResult, AppError};
+use limit::Limiter;
 
 /// A server is considered unhealthy if its last heartbeat is older than this. A server
 /// that has *never* heartbeated is treated as healthy (it may not run the heartbeat
@@ -60,25 +62,51 @@ const ADMIN_SERVER_COLUMNS: &str = "id, endpoint, country, city, capacity, activ
     rx_bytes_total, daita_tx_real, daita_tx_cover, daita_rx_cover_dropped, decap_probes, \
     obfs_decode_failures, decoy_forwards, created_at";
 
-/// Max requests per source IP per [`RATE_WINDOW`]. Protects the account-number bearer
-/// auth from brute force and the account-creation endpoint from abuse.
+/// Maximum number of requests from one client in [`RATE_WINDOW`]. Protects the account numbers
+/// from a brute-force search. Requests from the VPN servers have no limit: their token has 192
+/// random bits, and a client must not be able to use the limit of a server.
 const RATE_MAX: u32 = 60;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
+const ACCOUNT_WINDOW: Duration = Duration::from_secs(3600);
+/// The control plane removes a device that no client used for this time.
+pub const DEVICE_IDLE_SECS: i64 = 30 * DAY;
+const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+const DAY: i64 = 24 * 3600;
 /// Reject request bodies larger than this (JSON API — nothing is big).
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Drop requests that take longer than this.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-struct RateWindow {
-    start: Instant,
-    count: u32,
+/// Limits that an operator can change.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Devices of one account on all VPN servers together. An account is free, so without this
+    /// limit one person can use all the addresses of a server.
+    pub devices: u32,
+    /// Mesh devices of one account.
+    pub mesh_devices: u32,
+    /// New accounts from one client address in one hour.
+    pub accounts_per_hour: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            devices: 16,
+            mesh_devices: 32,
+            accounts_per_hour: 10,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: Db,
-    /// Fixed-window per-IP request counters.
-    rate: Arc<StdMutex<HashMap<IpAddr, RateWindow>>>,
+    limits: Limits,
+    requests: Arc<Limiter>,
+    new_accounts: Arc<Limiter>,
+    /// Proxies whose `X-Forwarded-For` header counts.
+    trusted_proxies: Arc<[IpNet]>,
     /// Admin bearer token gating remote server provisioning. `None` disables the admin API.
     admin_token: Option<Arc<String>>,
 }
@@ -87,9 +115,27 @@ impl AppState {
     pub fn new(pool: Db) -> Self {
         AppState {
             pool,
-            rate: Arc::new(StdMutex::new(HashMap::new())),
+            limits: Limits::default(),
+            requests: Arc::new(Limiter::new(RATE_MAX, RATE_WINDOW)),
+            new_accounts: Arc::new(Limiter::new(
+                Limits::default().accounts_per_hour,
+                ACCOUNT_WINDOW,
+            )),
+            trusted_proxies: Arc::new([]),
             admin_token: None,
         }
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self.new_accounts = Arc::new(Limiter::new(limits.accounts_per_hour, ACCOUNT_WINDOW));
+        self
+    }
+
+    /// Use the `X-Forwarded-For` header of requests from these addresses.
+    pub fn with_trusted_proxies(mut self, proxies: Vec<IpNet>) -> Self {
+        self.trusted_proxies = proxies.into();
+        self
     }
 
     /// Enable the admin API (remote `add-server`) with this bearer token.
@@ -97,35 +143,32 @@ impl AppState {
         self.admin_token = token.map(Arc::new);
         self
     }
-
-    /// Fixed-window rate check: true if this IP is under the limit (and counts it).
-    fn allow(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let mut map = self.rate.lock().unwrap();
-        let w = map.entry(ip).or_insert(RateWindow {
-            start: now,
-            count: 0,
-        });
-        if now.duration_since(w.start) > RATE_WINDOW {
-            *w = RateWindow {
-                start: now,
-                count: 0,
-            };
-        }
-        if w.count >= RATE_MAX {
-            false
-        } else {
-            w.count += 1;
-            true
-        }
-    }
 }
 
-/// Per-IP rate-limiting middleware. Skips limiting when no peer address is available
-/// (e.g. tests that mount the router without connect info).
+/// Limit the requests of each client. There is no limit if the peer address is not available
+/// (a test that mounts the router with no connect info).
 async fn rate_limit(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if let Some(ci) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        if !state.allow(ci.0.ip()) {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>();
+    let path = req.uri().path();
+    if let (Some(peer), false) = (peer, path.starts_with("/v1/internal/")) {
+        let peer = peer.0.ip();
+        if state.trusted_proxies.is_empty() && req.headers().contains_key("x-forwarded-for") {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    %peer,
+                    "a proxy sends requests, but --trusted-proxy is not set: all its clients \
+                     share one rate limit"
+                );
+            });
+        }
+        let client = limit::client_ip(peer, req.headers(), &state.trusted_proxies);
+        let now = Instant::now();
+        let mut allowed = state.requests.allow(client, now);
+        if path == "/v1/accounts" {
+            allowed = allowed && state.new_accounts.allow(client, now);
+        }
+        if !allowed {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(ApiError {
@@ -148,6 +191,8 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/servers/best", get(best_server))
         .route("/v1/devices", post(register_device))
         .route("/v1/devices/multihop", post(register_device_multihop))
+        .route("/v1/devices/renew", post(renew_device))
+        .route("/v1/devices/remove", post(remove_devices))
         .route("/v1/mesh/register", post(mesh_register))
         .route("/v1/mesh", get(mesh_list))
         .route(
@@ -174,13 +219,42 @@ pub fn app(state: AppState) -> Router {
 
 /// Serve the API on an already-bound listener until the process exits. Uses connect
 /// info so the per-IP rate limiter can see the client address. Convenience so callers
-/// (and tests) don't need to depend on `axum` directly.
+/// (and tests) don't need to depend on `axum` directly. Also removes the idle devices.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
-    axum::serve(
-        listener,
-        app(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    let pool = state.pool.clone();
+    let purge = async move {
+        let mut tick = tokio::time::interval(PURGE_INTERVAL);
+        loop {
+            tick.tick().await;
+            match purge_idle_devices(&pool, db::now_unix()).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(devices = n, "removed idle devices"),
+                Err(e) => tracing::warn!(error = %e, "could not remove idle devices"),
+            }
+        }
+    };
+    let api = app(state).into_make_service_with_connect_info::<SocketAddr>();
+    tokio::select! {
+        r = async { axum::serve(listener, api).await } => r,
+        () = purge => unreachable!("the purge loop does not end"),
+    }
+}
+
+/// Remove the devices that no client used for [`DEVICE_IDLE_SECS`]. Their addresses are then free.
+pub async fn purge_idle_devices(pool: &Db, now: i64) -> Result<u64, sqlx::Error> {
+    let mut removed = 0;
+    for table in ["devices", "mesh_devices"] {
+        // 0 is a row from an older version of this program.
+        let sql = format!("DELETE FROM {table} WHERE last_seen > 0 AND last_seen < ?");
+        let oldest = day(now) - DEVICE_IDLE_SECS;
+        removed += pool.execute_count(&sql, &[Val::from(oldest)]).await?;
+    }
+    Ok(removed)
+}
+
+/// The start of the day. The database keeps only the day of the last use, not the time.
+fn day(unix: i64) -> i64 {
+    unix - unix.rem_euclid(DAY)
 }
 
 // GET /version — the API contract version + this build (unauthenticated). Lets clients and
@@ -574,6 +648,60 @@ async fn register_device_multihop(
     Ok(Json(resp))
 }
 
+// POST /v1/devices/renew — the client still uses this device, so do not remove it as idle.
+async fn renew_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RenewDeviceRequest>,
+) -> ApiResult<StatusCode> {
+    let account = auth_account(&state, &headers).await?;
+    let today = day(db::now_unix());
+    let mut renewed = 0;
+    for table in ["devices", "mesh_devices"] {
+        let sql =
+            format!("UPDATE {table} SET last_seen = ? WHERE account_number = ? AND public_key = ?");
+        let params = [
+            Val::from(today),
+            Val::from(account.as_str()),
+            Val::from(req.public_key.to_base64()),
+        ];
+        renewed += state.pool.execute_count(&sql, &params).await?;
+    }
+    if renewed == 0 {
+        return Err(AppError::NotFound("no such device".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// POST /v1/devices/remove — remove one device of the account, or all of them. A POST, because
+// some proxies drop the body of a DELETE.
+async fn remove_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RemoveDevicesRequest>,
+) -> ApiResult<Json<RemoveDevicesResponse>> {
+    let account = auth_account(&state, &headers).await?;
+    let mut removed = 0;
+    for table in ["devices", "mesh_devices"] {
+        let mut sql = format!("DELETE FROM {table} WHERE account_number = ?");
+        let mut params = vec![Val::from(account.as_str())];
+        if let Some(key) = &req.public_key {
+            sql.push_str(" AND public_key = ?");
+            params.push(Val::from(key.to_base64()));
+        }
+        removed += state.pool.execute_count(&sql, &params).await?;
+    }
+    Ok(Json(RemoveDevicesResponse { removed }))
+}
+
+/// The error for an account that has its maximum number of devices.
+fn too_many_devices(max: u32) -> AppError {
+    AppError::Conflict(format!(
+        "this account has its maximum of {max} devices; remove the old ones with \
+         `oxide-client remove-devices`"
+    ))
+}
+
 /// Core device registration on `server_id`: allocates a tunnel IP and returns the connection
 /// details (with the server's own endpoint). A device key is on one server at a time. The call
 /// is idempotent on the same server, and it moves the device when `server_id` is different.
@@ -668,8 +796,12 @@ async fn register_core(
             state
                 .pool
                 .execute(
-                    "UPDATE devices SET pq_ciphertext = ? WHERE public_key = ?",
-                    &[Val::from(pq_ciphertext), Val::from(device_pk.as_str())],
+                    "UPDATE devices SET pq_ciphertext = ?, last_seen = ? WHERE public_key = ?",
+                    &[
+                        Val::from(pq_ciphertext),
+                        Val::from(day(db::now_unix())),
+                        Val::from(device_pk.as_str()),
+                    ],
                 )
                 .await?;
             return response_for(
@@ -689,12 +821,16 @@ async fn register_core(
         let assigned = ip_alloc::allocate(cidr, server_ip, &used)
             .ok_or_else(|| AppError::Conflict("server subnet exhausted".into()))?;
 
+        // The count is in the INSERT, so SQLite cannot exceed the limit. On Postgres, requests at
+        // the same time can exceed it by the number of database connections.
         match state
             .pool
-            .execute(
+            .execute_count(
                 "INSERT INTO devices
-                    (account_number, public_key, server_id, tunnel_ip, pq_ciphertext, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                    (account_number, public_key, server_id, tunnel_ip, pq_ciphertext, created_at,
+                     last_seen)
+                 SELECT ?, ?, ?, ?, ?, ?, ?
+                 WHERE (SELECT COUNT(*) FROM devices WHERE account_number = ?) < ?",
                 &[
                     Val::from(account),
                     Val::from(device_pk.as_str()),
@@ -702,11 +838,15 @@ async fn register_core(
                     Val::from(assigned.to_string()),
                     Val::from(pq_ciphertext),
                     Val::from(db::now_unix()),
+                    Val::from(day(db::now_unix())),
+                    Val::from(account),
+                    Val::from(i64::from(state.limits.devices)),
                 ],
             )
             .await
         {
-            Ok(()) => {
+            Ok(0) => return Err(too_many_devices(state.limits.devices)),
+            Ok(_) => {
                 return response_for(
                     assigned.to_string(),
                     cidr,
@@ -772,9 +912,10 @@ async fn mesh_register(
             state
                 .pool
                 .execute(
-                    "UPDATE mesh_devices SET endpoint = ? WHERE public_key = ?",
+                    "UPDATE mesh_devices SET endpoint = ?, last_seen = ? WHERE public_key = ?",
                     &[
                         Val::from(req.endpoint.as_str()),
+                        Val::from(day(db::now_unix())),
                         Val::from(device_pk.as_str()),
                     ],
                 )
@@ -787,20 +928,26 @@ async fn mesh_register(
             .ok_or_else(|| AppError::Conflict("mesh subnet exhausted".into()))?;
         match state
             .pool
-            .execute(
-                "INSERT INTO mesh_devices (account_number, public_key, mesh_ip, endpoint, created_at)
-                 VALUES (?, ?, ?, ?, ?)",
+            .execute_count(
+                "INSERT INTO mesh_devices
+                    (account_number, public_key, mesh_ip, endpoint, created_at, last_seen)
+                 SELECT ?, ?, ?, ?, ?, ?
+                 WHERE (SELECT COUNT(*) FROM mesh_devices WHERE account_number = ?) < ?",
                 &[
                     Val::from(account.as_str()),
                     Val::from(device_pk.as_str()),
                     Val::from(assigned.to_string()),
                     Val::from(req.endpoint.as_str()),
                     Val::from(db::now_unix()),
+                    Val::from(day(db::now_unix())),
+                    Val::from(account.as_str()),
+                    Val::from(i64::from(state.limits.mesh_devices)),
                 ],
             )
             .await
         {
-            Ok(()) => break 'alloc assigned.to_string(),
+            Ok(0) => return Err(too_many_devices(state.limits.mesh_devices)),
+            Ok(_) => break 'alloc assigned.to_string(),
             Err(e) if db::is_unique_violation(&e) => continue 'alloc,
             Err(e) => return Err(e.into()),
         }

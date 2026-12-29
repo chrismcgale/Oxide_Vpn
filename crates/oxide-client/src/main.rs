@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 
 use oxide_client_core::{
-    release_kill_switch, resolve_mesh, run_supervised, run_tunnel, ConnEvent, ConnectRequest,
-    MeshRequest, ReconnectPolicy,
+    keep_registered, release_kill_switch, resolve_mesh, run_supervised, run_tunnel, ConnEvent,
+    ConnectRequest, MeshRequest, ReconnectPolicy, RENEW_INTERVAL,
 };
 use oxide_common::{keys, Config, SecretKey};
 use oxide_control_client::ControlClient;
@@ -89,6 +89,17 @@ enum Cmd {
     },
     /// Remove the kill switch, the routes and the DNS configuration that a killed client left.
     Unblock,
+    /// Remove devices from the account, for example when it has its maximum number. A device that
+    /// is connected registers again by itself.
+    RemoveDevices {
+        #[arg(long)]
+        control_plane: String,
+        #[arg(long)]
+        account: String,
+        /// Remove only the device with this public key (base64). Omit to remove all devices.
+        #[arg(long)]
+        public_key: Option<String>,
+    },
     /// Create a new anonymous account via the control plane and print it.
     Account {
         #[arg(long)]
@@ -143,18 +154,43 @@ async fn main() -> Result<()> {
             let resolved = resolve_mesh(&req).await?;
             // Mesh is peer-to-peer within your own devices; no kill switch (it carries
             // only mesh traffic, not your default route).
-            run_tunnel(
+            let device = keys::public_from_secret(&resolved.iface.private_key);
+            let tunnel = run_tunnel(
                 &resolved.iface,
                 resolved.peers,
                 None,
                 None, // mesh: no liveness watchdog (a peerless mesh is legitimate)
                 shutdown_signal(),
                 |_| {},
-            )
-            .await
-            .map(|_| ())
+            );
+            let renew = keep_registered(
+                &req.control_plane,
+                &[],
+                &req.account,
+                device,
+                RENEW_INTERVAL,
+            );
+            tokio::select! {
+                r = tunnel => r.map(|_| ()),
+                () = renew => unreachable!("the renewal loop does not end"),
+            }
         }
         Cmd::Unblock => release_kill_switch().await,
+        Cmd::RemoveDevices {
+            control_plane,
+            account,
+            public_key,
+        } => {
+            let key = public_key
+                .map(|k| k.parse())
+                .transpose()
+                .context("invalid --public-key")?;
+            let removed = ControlClient::new(&control_plane)
+                .remove_devices(&account.replace(' ', ""), key)
+                .await?;
+            println!("Removed devices: {removed}");
+            Ok(())
+        }
         Cmd::Account { control_plane } => {
             let number = ControlClient::new(&control_plane).create_account().await?;
             println!("{}", oxide_common::account::format_grouped(&number));

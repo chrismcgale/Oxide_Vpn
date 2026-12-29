@@ -14,7 +14,8 @@ use oxide_common::api::{
     AdminServersResponse, CreateAccountResponse, HeartbeatRequest, MeshListResponse, MeshPeer,
     MeshRegisterRequest, MeshRegisterResponse, MultihopRegisterRequest, PeerEntry,
     PeerListResponse, RegisterDeviceRequest, RegisterDeviceResponse, RelayEntry, RelayListResponse,
-    RotateTokenResponse, ServerInfo, ServerListResponse, VersionResponse, API_VERSION,
+    RemoveDevicesRequest, RemoveDevicesResponse, RenewDeviceRequest, RotateTokenResponse,
+    ServerInfo, ServerListResponse, VersionResponse, API_VERSION,
 };
 use oxide_common::PublicKey;
 
@@ -286,6 +287,38 @@ impl ControlClient {
             .context("POST /v1/devices/multihop")?;
         let resp = check(resp).await?;
         Ok(resp.json().await?)
+    }
+
+    /// Tell the control plane that this device is still in use, so that it is not removed as idle.
+    pub async fn renew_device(&self, account: &str, public_key: PublicKey) -> Result<()> {
+        let resp = self
+            .http
+            .post(self.url("/v1/devices/renew"))
+            .bearer_auth(account)
+            .json(&RenewDeviceRequest { public_key })
+            .send()
+            .await
+            .context("POST /v1/devices/renew")?;
+        check(resp).await?;
+        Ok(())
+    }
+
+    /// Remove one device of the account, or all of them with `None`. Returns their number.
+    pub async fn remove_devices(
+        &self,
+        account: &str,
+        public_key: Option<PublicKey>,
+    ) -> Result<u64> {
+        let resp = self
+            .http
+            .post(self.url("/v1/devices/remove"))
+            .bearer_auth(account)
+            .json(&RemoveDevicesRequest { public_key })
+            .send()
+            .await
+            .context("POST /v1/devices/remove")?;
+        let body: RemoveDevicesResponse = check(resp).await?.json().await?;
+        Ok(body.removed)
     }
 
     /// Server-facing: fetch the relay routes this (entry) server should run.

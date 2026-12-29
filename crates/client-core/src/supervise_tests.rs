@@ -20,6 +20,8 @@ enum Step {
     LoseLink,
     /// The tunnel runs until the caller stops it.
     Run,
+    /// The user asks for a new identity while the tunnel runs.
+    NewIdentity,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +38,7 @@ struct ScriptedHost {
     calls: Mutex<Vec<Call>>,
     /// Set to stop the supervisor when the `Run` step starts.
     stop: watch::Sender<bool>,
+    identity: watch::Sender<u64>,
 }
 
 impl ScriptedHost {
@@ -45,6 +48,7 @@ impl ScriptedHost {
             steps: Mutex::new(steps.into()),
             calls: Mutex::default(),
             stop,
+            identity: watch::Sender::new(0),
         };
         (host, stop_rx)
     }
@@ -96,6 +100,11 @@ impl Host for ScriptedHost {
             Step::LoseLink => Ok(TunnelOutcome::LinkDead { was_up: true }),
             Step::Run => {
                 let _ = self.stop.send(true);
+                stop.await;
+                Ok(TunnelOutcome::Disconnected)
+            }
+            Step::NewIdentity => {
+                self.identity.send_modify(|v| *v += 1);
                 stop.await;
                 Ok(TunnelOutcome::Disconnected)
             }
@@ -199,14 +208,13 @@ async fn run(
     policy: ReconnectPolicy,
     stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (_identity, identity_rx) = watch::channel(0);
     let session = supervise(
         host,
         req,
         kill_switch,
         policy,
         stop,
-        identity_rx,
+        host.identity.subscribe(),
         |_| {},
         |_| {},
     );
@@ -318,4 +326,48 @@ async fn delay_breaks_a_tie_between_servers_with_equal_load() {
     let (req, _, _) = control_plane(&dir).await;
     let resolved = resolve_connection(&req).await.unwrap();
     assert_eq!(resolved.server_id.as_deref(), Some("a"));
+}
+
+/// The old device must not hold an address and one of the devices of the account.
+#[tokio::test]
+async fn a_new_identity_removes_the_old_device() {
+    let dir = TestDir::new("identity");
+    let (req, _, tokens) = control_plane(&dir).await;
+    let (host, stop) = ScriptedHost::new([Step::NewIdentity, Step::NewIdentity, Step::Run]);
+    let cc = ControlClient::new(&req.control_plane);
+    let key_file = req.key_file.clone();
+    run(&host, req, false, fast(), stop).await.unwrap();
+
+    let mut devices = cc.fetch_peers("a", &tokens[0]).await.unwrap();
+    devices.extend(cc.fetch_peers("b", &tokens[1]).await.unwrap());
+    let current = keys::public_from_secret(&load_or_create_key(&key_file).unwrap());
+    let devices: Vec<_> = devices.into_iter().map(|p| p.public_key).collect();
+    assert_eq!(devices, [current]);
+}
+
+#[tokio::test]
+async fn a_connected_client_renews_its_device() {
+    let dir = TestDir::new("renew");
+    let (req, _, _) = control_plane(&dir).await;
+    let cc = ControlClient::new(&req.control_plane);
+    let device = keys::public_from_secret(&keys::generate_secret());
+    cc.register_device(&req.account, device, "a", None)
+        .await
+        .unwrap();
+    let pool = db::connect(&dir.0.join("cp.db").to_string_lossy())
+        .await
+        .unwrap();
+    pool.execute("UPDATE devices SET last_seen = 1", &[])
+        .await
+        .unwrap();
+    let renew = keep_registered(
+        &req.control_plane,
+        &[],
+        &req.account,
+        device,
+        Duration::from_millis(20),
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(1), renew).await;
+    let seen = pool.scalar_i64("SELECT last_seen FROM devices", &[]).await;
+    assert!(seen.unwrap() > 1, "the client did not renew");
 }

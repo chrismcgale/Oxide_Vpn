@@ -108,7 +108,11 @@ gives tunnel addresses, and selects a server by load and location. It has an adm
 Prometheus metrics. It uses SQLite, or Postgres if more than one node shares the database.
 
 - It serves plain HTTP. Put it behind a TLS proxy, because it is the root of trust for the server
-  keys. All clients behind one proxy share the limit of 60 requests each minute.
+  keys. Start it with `--trusted-proxy <proxy address>`. Without this option, all clients behind the
+  proxy share the limits of 60 requests each minute and 10 new accounts each hour. The VPN servers
+  have no request limit.
+- An account can have 16 VPN devices and 32 mesh devices. A device with no use for 30 days goes
+  away. `oxide-client remove-devices` removes devices immediately.
 - It knows the account, the devices, the current server and the source address of each request.
 - Secret files (`server.toml`, device keys, the SQLite file) have mode 0600. They are not encrypted.
 
