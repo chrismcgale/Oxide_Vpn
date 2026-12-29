@@ -44,6 +44,11 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
         run: cargo test -p oxide-agentd --test live -- --ignored
 
+      - name: NAT rules of the server in a private network namespace
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo unshare -n
+        run: cargo test -p oxide-net-linux --test live -- --ignored
+
   audit:
     name: cargo-deny (advisories)
     runs-on: ubuntu-latest

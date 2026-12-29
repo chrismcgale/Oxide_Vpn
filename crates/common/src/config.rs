@@ -234,6 +234,14 @@ pub struct NatConfig {
     /// the interface owning the default route.
     #[serde(default)]
     pub egress: Option<String>,
+    /// Networks that the clients can use in addition to the internet: private networks behind the
+    /// server, or addresses of the server itself. By default a client can use only the internet
+    /// and the DNS service of the server.
+    #[serde(default)]
+    pub allow: Vec<IpNet>,
+    /// Let the clients of this server send packets to each other.
+    #[serde(default)]
+    pub client_to_client: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
