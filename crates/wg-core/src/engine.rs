@@ -572,9 +572,20 @@ impl<T: TunQueue> Engine<T> {
         else {
             return;
         };
-        // A cookie comes from a person who knows the server's public key, which is not a secret.
-        if matches!(packet, Packet::PacketCookieReply(_)) {
-            return;
+        match packet {
+            // A cookie comes from a person who knows the server's public key, which is not a
+            // secret.
+            Packet::PacketCookieReply(_) => return,
+            // After a restart or a PSK rotation, boringtun does not know the time of the last
+            // initiation, so a recorded one is valid again. Answer it, but wait for a message on
+            // the new session before the endpoint moves. A client sends one immediately.
+            Packet::HandshakeInit(_) if peer.endpoint() != Some(src) => {
+                for d in to_network {
+                    Self::send_unshaped(shared, &d, src).await;
+                }
+                return;
+            }
+            _ => {}
         }
         if peer.set_endpoint(src) {
             debug!(peer = %PublicKey(id).to_base64(), %src, "learned/updated peer endpoint");
@@ -589,7 +600,8 @@ impl<T: TunQueue> Engine<T> {
         }
     }
 
-    /// Send one datagram that belongs to no peer, so it cannot go through the queue of one.
+    /// Send one datagram to an address that is not the endpoint of a peer, so it cannot go through
+    /// the queue of one.
     async fn send_unshaped(shared: &Shared<T>, datagram: &[u8], to: SocketAddr) {
         let cell = match shared.daita.as_deref() {
             Some(d) => oxide_daita::frame_real(datagram, d.cell_size),

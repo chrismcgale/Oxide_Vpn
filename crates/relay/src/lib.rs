@@ -27,7 +27,8 @@ use tokio::net::{ToSocketAddrs, UdpSocket};
 
 pub use flows::Flows;
 
-const BUF: usize = 2048;
+/// Room for the largest datagram of each transport (`OBFS_BUF` in `wg-core`).
+const BUF: usize = 4096;
 /// Drop a client flow after this much inactivity.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Maximum number of clients of one relay. Each one uses a file descriptor.

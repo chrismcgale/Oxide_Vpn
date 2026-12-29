@@ -19,8 +19,9 @@ use oxide_obfs::{deobfuscate, obfuscate};
 use crate::decoy::DecoyForwarder;
 use crate::mimic::MimicTransport;
 
-/// Scratch buffer for an obfuscated datagram (WireGuard max + obfs overhead).
-const OBFS_BUF: usize = 2048;
+/// Scratch buffer for a stealth datagram: a WireGuard datagram of the maximum size and the
+/// headers of `obfs` and `quic`. A datagram that does not fit is lost.
+const OBFS_BUF: usize = 4096;
 
 /// Current Unix time in seconds, used to timestamp and freshness-check QUIC Initials.
 fn now_secs() -> u64 {
