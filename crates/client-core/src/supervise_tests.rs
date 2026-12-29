@@ -371,3 +371,45 @@ async fn a_connected_client_renews_its_device() {
     let seen = pool.scalar_i64("SELECT last_seen FROM devices", &[]).await;
     assert!(seen.unwrap() > 1, "the client did not renew");
 }
+
+/// Three servers: exit `x`, and `a` and `b` as possible entries. The relay port shows the entry.
+#[tokio::test]
+async fn multihop_avoids_an_entry_that_failed() {
+    let dir = TestDir::new("entry");
+    let (mut req, _, _) = control_plane(&dir).await;
+    let pool = db::connect(&dir.0.join("cp.db").to_string_lossy())
+        .await
+        .unwrap();
+    let public_key = keys::public_from_secret(&keys::generate_secret()).to_base64();
+    let exit = NewServer {
+        id: "x",
+        public_key: &public_key,
+        endpoint: "203.0.113.9:51820",
+        cidr: "10.9.0.0/24".parse().unwrap(),
+        country: None,
+        city: None,
+        capacity: 0,
+        dns: None,
+        obfuscation_key: None,
+        pq_public_key: None,
+        transport: None,
+        daita: false,
+    };
+    add_server(&pool, exit).await.unwrap();
+    req.exit = Some("x".into());
+
+    // Both entries fail in turn. With no other entry, the client uses a failed one again.
+    let (host, stop) = ScriptedHost::new([Step::LoseLink, Step::LoseLink, Step::Run]);
+    run(&host, req.clone(), false, fast(), stop).await.unwrap();
+    let entries: Vec<_> = host.servers().iter().map(|a| a.ip().to_string()).collect();
+    assert_eq!(entries, ["203.0.113.1", "203.0.113.2", "203.0.113.1"]);
+
+    // The location applies to the entry.
+    pool.execute("UPDATE servers SET country = 'CA' WHERE id = 'b'", &[])
+        .await
+        .unwrap();
+    req.country = Some("CA".into());
+    let (host, stop) = ScriptedHost::new([Step::Run]);
+    run(&host, req, false, fast(), stop).await.unwrap();
+    assert_eq!(host.servers()[0].ip().to_string(), "203.0.113.2");
+}

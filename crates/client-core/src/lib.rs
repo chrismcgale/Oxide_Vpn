@@ -79,6 +79,8 @@ pub struct Resolved {
     pub iface: InterfaceConfig,
     pub peers: Vec<PeerParams>,
     pub server_id: Option<String>,
+    /// The multihop entry.
+    pub entry_id: Option<String>,
     pub exit_id: Option<String>,
     /// The server's post-quantum public key (base64), if it runs PQ — kept so the rekey driver
     /// can re-encapsulate to it. Only populated for single-hop (rekey targets single-hop).
@@ -106,16 +108,16 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
 
     // The single-hop server's PQ public key (base64), captured so the rekey driver can
     // re-encapsulate. `None` for multihop (rekey targets single-hop in v1).
+    let mut entry_used = None;
     let (reg, psk, server_id, exit_id, pq_public_key) = if let Some(exit_id) = &req.exit {
+        let servers = cc.list_servers(&account).await.context("listing servers")?;
         let entry_id = match &req.entry {
             Some(e) => e.clone(),
-            None => pick_entry(&cc, &account, exit_id).await?,
+            None => pick_entry(&servers, exit_id, req).await?,
         };
+        entry_used = Some(entry_id.clone());
         info!(entry = %entry_id, exit = %exit_id, "multihop path");
-        let (pq_ct, psk) = match cc
-            .list_servers(&account)
-            .await
-            .context("listing servers")?
+        let (pq_ct, psk) = match servers
             .into_iter()
             .find(|s| &s.id == exit_id)
             .and_then(|s| s.pq_public_key)
@@ -188,6 +190,7 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
         iface,
         peers: vec![peer],
         server_id,
+        entry_id: entry_used,
         exit_id,
         pq_public_key,
     })
@@ -285,25 +288,34 @@ pub async fn resolve_mesh(req: &MeshRequest) -> Result<Resolved> {
         iface,
         peers,
         server_id: None,
+        entry_id: None,
         exit_id: None,
         pq_public_key: None, // mesh has no exit server to rekey against
     })
 }
 
-/// Auto-pick an entry server for multihop: the least-loaded server that isn't the exit.
-pub async fn pick_entry(cc: &ControlClient, account: &str, exit_id: &str) -> Result<String> {
-    if let Ok(b) = cc.best_server(account, None, None).await {
-        if b.id != exit_id {
-            return Ok(b.id);
-        }
+/// Select an entry for multihop: a healthy server with the lowest load that is not the exit. The
+/// location of the request applies to the entry. A server that failed recently is used only if
+/// there is no other one.
+async fn pick_entry(servers: &[ServerInfo], exit_id: &str, req: &ConnectRequest) -> Result<String> {
+    let find = |exclude: &[String]| {
+        let mut exclude = exclude.to_vec();
+        exclude.push(exit_id.to_string());
+        reconnect::least_loaded(
+            servers,
+            req.country.as_deref(),
+            req.city.as_deref(),
+            &exclude,
+        )
+    };
+    let mut tied = find(&req.exclude);
+    if tied.is_empty() {
+        tied = find(&[]);
     }
-    cc.list_servers(account)
+    nearest_server(&tied, req.measure_delay)
         .await
-        .context("listing servers for entry selection")?
-        .into_iter()
-        .find(|s| s.id != exit_id)
-        .map(|s| s.id)
-        .context("no server available to act as a multihop entry")
+        .map(|s| s.id.clone())
+        .context("no healthy server is available as the multihop entry")
 }
 
 /// Turn a control-plane registration into a local interface config + server peer.
@@ -1130,9 +1142,11 @@ where
                 on_event(ConnEvent::NewIdentity);
             }
             TunnelOutcome::LinkDead { was_up } => {
-                if !server.is_empty() {
-                    failed.push((server.clone(), std::time::Instant::now()));
-                }
+                // With multihop, either server can be the cause. The exit is fixed, so a new
+                // entry is the only change that can help.
+                let now = std::time::Instant::now();
+                let used = [Some(server.clone()), resolved.entry_id.clone()];
+                failed.extend(used.into_iter().flatten().map(|id| (id, now)));
                 // A session that was established and dropped retries promptly; one that never
                 // connected backs off progressively (the endpoint may be blocked/down).
                 attempt = if was_up { 1 } else { attempt.saturating_add(1) };
@@ -1323,6 +1337,7 @@ mod tests {
                 iface,
                 peers: vec![peer],
                 server_id: server_id.map(str::to_string),
+                entry_id: None,
                 exit_id: None,
                 pq_public_key: pq,
             }
