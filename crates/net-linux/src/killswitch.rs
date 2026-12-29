@@ -20,7 +20,8 @@
 //! a drop policy. This module does not decide when to remove the table. The table stays until
 //! [`disable`], also if the process stops, so a crash blocks traffic and does not leak it.
 //!
-//! Limits: the chains filter IP packets only. ARP and raw packet sockets (DHCP clients use these)
+//! Limits: the chains filter IP packets that the host sends or routes. A guest on a layer 2 bridge
+//! with a physical interface does not go through them. The chains filter IP packets only. ARP and raw packet sockets (DHCP clients use these)
 //! are not affected. Every local process can send to a permitted endpoint.
 //!
 //! The rules go over **netlink** (via `rustables`), with no `nft` binary. The permit set is pure
@@ -31,7 +32,9 @@ use std::io;
 
 use oxide_common::killswitch::{PermittedEndpoint, L4};
 use rustables::error::QueryError;
-use rustables::expr::{Cmp, CmpOp, Meta, MetaType, Payload, Register};
+use rustables::expr::{
+    Bitwise, Cmp, CmpOp, ConnTrackState, Conntrack, ConntrackKey, Meta, MetaType, Payload, Register,
+};
 use rustables::sys::NFT_PAYLOAD_TRANSPORT_HEADER;
 use rustables::{
     Batch, Chain, ChainPolicy, ChainType, Hook, HookClass, MsgType, Protocol, ProtocolFamily, Rule,
@@ -46,8 +49,9 @@ const TABLE: &str = "oxide-ks";
 pub enum Permit {
     /// Allow traffic leaving via this interface (by name): loopback and the tunnel.
     OutInterface(String),
-    /// Allow traffic that comes in on this interface: replies from the tunnel to a forwarded flow.
-    InInterface(String),
+    /// Allow traffic that comes in on this interface if it belongs to a flow that is not new:
+    /// replies from the tunnel to a forwarded flow. The VPN server cannot start a connection.
+    RepliesFrom(String),
     /// Allow traffic to one remote address, protocol and port.
     Endpoint(PermittedEndpoint),
     /// Allow one ICMPv6 message type (neighbour solicitation or advertisement).
@@ -75,7 +79,7 @@ pub fn permits(tun_if: &str, endpoints: &[PermittedEndpoint]) -> Vec<Permit> {
 pub fn forward_permits(tun_if: &str) -> Vec<Permit> {
     vec![
         Permit::OutInterface(tun_if.to_string()),
-        Permit::InInterface(tun_if.to_string()),
+        Permit::RepliesFrom(tun_if.to_string()),
     ]
 }
 
@@ -120,7 +124,17 @@ fn add_chain(
     for p in permits {
         let rule = match p {
             Permit::OutInterface(name) => Rule::new(&chain)?.oiface(name)?.accept(),
-            Permit::InInterface(name) => Rule::new(&chain)?.iiface(name)?.accept(),
+            Permit::RepliesFrom(name) => {
+                let states = ConnTrackState::ESTABLISHED | ConnTrackState::RELATED;
+                // The register has the state as a number in host byte order.
+                let mask = Bitwise::new(states.bits().to_ne_bytes(), 0u32.to_ne_bytes())?;
+                Rule::new(&chain)?
+                    .iiface(name)?
+                    .with_expr(Conntrack::new(ConntrackKey::State))
+                    .with_expr(mask)
+                    .with_expr(Cmp::new(CmpOp::Neq, 0u32.to_ne_bytes()))
+                    .accept()
+            }
             Permit::Endpoint(PermittedEndpoint { addr, proto }) => {
                 let proto = match proto {
                     L4::Tcp => Protocol::TCP,

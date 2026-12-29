@@ -80,8 +80,10 @@ An application can protect its plaintext after the exit with TLS or a similar pr
 
 The switch is active from before the first request to the control plane until the user disconnects.
 It permits loopback, the tunnel interface, the current server, and the control plane. An IPv6
-endpoint also needs neighbour discovery. Traffic that the host forwards for containers, virtual
-machines or a hotspot can use only the tunnel interface.
+endpoint also needs neighbour discovery. Traffic that the host routes for containers, virtual
+machines or a hotspot can use only the tunnel interface. From the tunnel, only replies can enter
+these networks. A guest on a layer 2 bridge with a physical interface is not covered: it has its
+own connection to the local network, and its packets do not go through these rules.
 
 - **A deliberate disconnect opens it.** Ctrl-C, SIGTERM, a disconnect in the TUI, or a stop of
   `oxide-agentd` restores the routes and DNS, and normal traffic starts again.

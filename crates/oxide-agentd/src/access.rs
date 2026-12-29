@@ -11,6 +11,7 @@ use std::os::unix::fs::{chown, DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use oxide_common::agent::DEFAULT_SOCKET;
 use tokio::net::{UnixListener, UnixStream};
 use tracing::warn;
 
@@ -39,17 +40,13 @@ fn group_id(name: &str) -> Result<Option<u32>> {
     }
 }
 
-/// Listen on `socket` with mode 0660 for `group`, or 0600 without a group. A new parent directory
-/// gets the same access.
+/// Listen on `socket` with mode 0660 for `group`, or 0600 without a group. The parent directory
+/// gets the same access if it is new, or if it is the default one, which belongs to the agent. A
+/// different directory does not change, because other programs can use it.
 pub fn bind(socket: &Path, group: Option<u32>) -> Result<UnixListener> {
-    if let Some(dir) = socket.parent().filter(|d| !d.exists()) {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o750)
-            .create(dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
-        chown(dir, None, group)
-            .with_context(|| format!("setting the group of {}", dir.display()))?;
+    let dir = socket.parent().unwrap_or(Path::new("/"));
+    if !dir.exists() || is_own_dir(dir) {
+        give_dir(dir, group)?;
     }
     // Clear a stale socket.
     let _ = std::fs::remove_file(socket);
@@ -65,6 +62,23 @@ pub fn bind(socket: &Path, group: Option<u32>) -> Result<UnixListener> {
             .with_context(|| format!("setting the group of {}", socket.display()))?;
     }
     Ok(listener)
+}
+
+fn is_own_dir(dir: &Path) -> bool {
+    Some(dir) == Path::new(DEFAULT_SOCKET).parent()
+}
+
+/// Create `dir` if necessary, and open it only to `group`. The group can be newer than the
+/// directory, so an old directory also changes.
+fn give_dir(dir: &Path, group: Option<u32>) -> Result<()> {
+    let mode = 0o750;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(dir)
+        .and_then(|()| chown(dir, None, group))
+        .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)))
+        .with_context(|| format!("setting the access to {}", dir.display()))
 }
 
 /// Whether the process at the other end can control the agent.
@@ -133,6 +147,40 @@ mod tests {
     fn a_group_that_does_not_exist_is_an_error_only_if_requested() {
         assert!(socket_group(Some("no-such-group-oxide")).is_err());
         assert_eq!(group_id("root").unwrap(), Some(0));
+    }
+
+    /// The group `oxide` can be made after the first start of the agent.
+    #[tokio::test]
+    async fn an_old_directory_gets_the_group_at_the_next_start() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("oxide-old-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let set = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let access = || {
+            let m = std::fs::metadata(&dir).unwrap();
+            (m.permissions().mode() & 0o777, m.gid())
+        };
+        // A user can give a file to each of their groups.
+        let mut groups = vec![0; 1024];
+        // SAFETY: the buffer has room for 1024 ids.
+        let n = unsafe { libc::getgroups(1024, groups.as_mut_ptr()) };
+        groups.truncate(n as usize);
+        let old = access().1;
+        let new = groups.into_iter().find(|g| *g != old).unwrap_or(old);
+
+        set(0o700);
+        give_dir(&dir, Some(new)).unwrap();
+        assert_eq!(access(), (0o750, new));
+
+        // A directory from `--socket` can belong to other programs.
+        assert!(is_own_dir(Path::new("/run/oxide")) && !is_own_dir(Path::new("/run")));
+        set(0o755);
+        bind(&dir.join("agent.sock"), Some(old)).unwrap();
+        assert_eq!(access(), (0o755, new));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
