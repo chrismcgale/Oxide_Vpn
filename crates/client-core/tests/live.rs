@@ -447,21 +447,25 @@ async fn a_crash_does_not_stop_the_lookup_of_the_control_plane() {
 
 #[tokio::test]
 #[ignore = "changes routes; run in a private network namespace"]
-async fn a_full_tunnel_without_dns_is_refused() {
+async fn a_full_tunnel_without_dns_in_the_tunnel_is_refused() {
     underlay();
     let before = routes();
-    let (mut cfg, peers) = config("plain", "10.50.0.3:51820");
-    cfg.interface.keep_system_dns = false;
-    let error = run_tunnel(
-        &cfg.interface,
-        peers,
-        None,
-        None,
-        std::future::pending(),
-        |_| panic!("started"),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("DNS"), "{error:#}");
-    assert_eq!(routes(), before);
+    // The address of the server has a route around the tunnel.
+    for dns in [None, Some("10.50.0.3")] {
+        let (mut cfg, peers) = config("plain", "10.50.0.3:51820");
+        cfg.interface.keep_system_dns = false;
+        cfg.interface.dns = dns.map(|d| d.parse().unwrap());
+        let error = run_tunnel(
+            &cfg.interface,
+            peers,
+            None,
+            None,
+            std::future::pending(),
+            |_| panic!("started"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Set `dns`"), "{error:#}");
+        assert_eq!(routes(), before);
+    }
 }

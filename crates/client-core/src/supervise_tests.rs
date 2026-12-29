@@ -374,6 +374,24 @@ async fn a_connected_client_renews_its_device() {
     assert!(seen.unwrap() > 1, "the client did not renew");
 }
 
+/// An older control plane accepted values that a client cannot use.
+#[tokio::test]
+async fn a_server_with_a_bad_value_is_avoided() {
+    for change in ["dns = 'resolver.example'", "endpoint = 'vpn.example:51820'"] {
+        let dir = TestDir::new("bad-server");
+        let (req, _, _) = control_plane(&dir).await;
+        let pool = db::connect(&dir.0.join("cp.db").to_string_lossy())
+            .await
+            .unwrap();
+        // Without the change, the first choice is `a`.
+        let sql = format!("UPDATE servers SET {change} WHERE id = 'a'");
+        pool.execute(&sql, &[]).await.unwrap();
+        let (host, stop) = ScriptedHost::new([Step::Run]);
+        run(&host, req, false, fast(), stop).await.unwrap();
+        assert_eq!(host.servers(), [SERVER_B.parse().unwrap()], "{change}");
+    }
+}
+
 /// Three servers: exit `x`, and `a` and `b` as possible entries. The relay port shows the entry.
 #[tokio::test]
 async fn multihop_avoids_an_entry_that_failed() {

@@ -99,6 +99,17 @@ impl Resolved {
     }
 }
 
+/// The control plane gave values that a client cannot use for this server, so a new attempt with
+/// the same server also fails.
+#[derive(Debug)]
+struct BadServer(String);
+
+impl std::fmt::Display for BadServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the client cannot use the server {}", self.0)
+    }
+}
+
 /// Resolve a connection via the control plane (no privileges required).
 pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
     let account = req.account.replace(' ', "");
@@ -181,7 +192,11 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
     };
     info!(assigned_ip = %reg.assigned_ip, endpoint = %reg.server.endpoint, "device registered");
 
-    let (mut iface, peer) = resolve_registration(device_key, &reg, req.mtu, psk)?;
+    let (mut iface, peer) = resolve_registration(device_key, &reg, req.mtu, psk).map_err(|e| {
+        // With multihop, only the entry can change.
+        let used = entry_used.clone().or_else(|| server_id.clone());
+        e.context(BadServer(used.unwrap_or_default()))
+    })?;
     if req.keep_system_dns {
         iface.dns = None;
         iface.keep_system_dns = true;
@@ -338,11 +353,20 @@ pub fn resolve_registration(
     // The registration is always for a full tunnel, so there must be a resolver inside it. Without
     // one from the operator, use the server itself: if it has no resolver, DNS fails and does not
     // leak.
-    let dns = match &reg.dns {
-        Some(dns) => dns.parse().with_context(|| format!("bad dns: {dns}"))?,
-        None => {
-            warn!(server = %reg.server.tunnel_ip, "the server gives no DNS address; using its tunnel address");
+    let given: Option<IpAddr> = match &reg.dns {
+        Some(dns) => Some(dns.parse().with_context(|| format!("bad dns: {dns}"))?),
+        None => None,
+    };
+    let dns = match given {
+        // The route to the endpoint goes around the tunnel, and so would the queries.
+        Some(dns) if dns != endpoint.ip() => dns,
+        _ => {
             let ip = &reg.server.tunnel_ip;
+            warn!(
+                dns = %ip,
+                "the server gives no DNS address in the tunnel; using its tunnel address. If names \
+                 do not resolve, the server has no resolver there"
+            );
             ip.parse().with_context(|| format!("bad tunnel_ip: {ip}"))?
         }
     };
@@ -545,6 +569,18 @@ where
     }
 
     let mut full_tunnel_endpoint: Option<SocketAddr> = None;
+    // The server needs a route around the tunnel, and the queries would use it too.
+    if let Some(dns) = iface.dns.filter(|_| plan.is_full_tunnel()) {
+        if peers
+            .iter()
+            .any(|p| p.endpoint.is_some_and(|e| e.ip() == dns))
+        {
+            anyhow::bail!(
+                "the DNS server {dns} is also the VPN server, so the queries would go around the \
+                 tunnel. Set `dns` to the tunnel address of the server"
+            );
+        }
+    }
 
     // Full-tunnel: pin the server endpoint via the current default gateway BEFORE swinging
     // the default, or the encrypted UDP would recurse into the tunnel. The gateway is
@@ -1011,7 +1047,10 @@ where
             Err(e) => {
                 attempt = attempt.saturating_add(1);
                 let wait = reconnect::backoff(attempt, &policy);
-                warn!(error = %e, ?wait, "could not resolve a server; retrying");
+                warn!(error = %format!("{e:#}"), ?wait, "could not resolve a server; retrying");
+                if let Some(BadServer(id)) = e.downcast_ref() {
+                    failed.push((id.clone(), std::time::Instant::now()));
+                }
                 if sleep_or_stop(wait, &mut stop).await {
                     break;
                 }
@@ -1271,6 +1310,8 @@ mod tests {
         };
         assert_eq!(resolve(Some("10.8.0.53")).unwrap(), "10.8.0.53");
         assert_eq!(resolve(None).unwrap(), "10.8.0.1");
+        // The endpoint is outside the tunnel.
+        assert_eq!(resolve(Some("203.0.113.7")).unwrap(), "10.8.0.1");
         assert!(resolve(Some("resolver.example")).is_err());
     }
 

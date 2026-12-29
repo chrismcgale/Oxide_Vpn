@@ -71,9 +71,10 @@ An application can protect its plaintext after the exit with TLS or a similar pr
   in `/proc`. `OXIDE_ADMIN_TOKEN` avoids this for the token.
 - **Denial of service.** The server limits handshakes, relay clients, probes and `mimic`
   connections. A datagram that is not authentic cannot move the endpoint of a client. The control
-  plane limits requests and new accounts by address, and the devices of each account. A person with
-  many addresses can still make many accounts and use all the tunnel addresses of a server. There
-  is no other protection.
+  plane limits requests, new accounts and new devices by address, and the devices of each account.
+  These limits only slow a person down. With the default of 64 new devices each day, one address
+  can use all the tunnel addresses of a `/24` server in 4 days, and keep them. Many addresses do it
+  immediately. There is no other protection.
 
 ## The kill switch and a disconnect
 
@@ -97,7 +98,7 @@ machines or a hotspot can use only the tunnel interface.
 | Control plane: devices | Account number, public key, current server, tunnel address, post-quantum ciphertext, creation time, day of last use | Same. A move to another server replaces the row. The row goes away after 30 days with no use, after a "new identity", or with `oxide-client remove-devices`. |
 | Control plane: mesh | Account number, public key, mesh address, **real endpoint**, creation time, day of last use | Same. It goes away after 30 days with no use. |
 | Control plane: servers | Keys and endpoints, tokens, obfuscation keys, byte totals | Same |
-| Control plane: memory | Source addresses, for the rate limits | Not on disk. An entry goes away with the first request after its time window (one minute, or one hour for a new account). |
+| Control plane: memory | Source addresses, for the rate limits | Not on disk. An entry goes away with the first request after its time window (one minute, one hour for a new account, or one day for a new device). |
 | Server | Peers and endpoints | Memory only. The config file has the server's secrets, mode 0600. |
 | Server log | At the default level, an entry relay writes the client address if it cannot forward a packet. At `debug`, peer keys and addresses. | Standard output. The host can store it. |
 | Client | Device key | File, mode 0600 |

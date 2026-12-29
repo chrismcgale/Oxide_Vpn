@@ -14,8 +14,8 @@ use oxide_common::account::is_valid_account_number;
 use oxide_common::keys::{generate_secret, public_from_secret};
 use oxide_control_client::ControlClient;
 use oxide_control_plane::{
-    add_server, app, db, purge_idle_devices, render_metrics, AppState, Limits, NewServer,
-    DEVICE_IDLE_SECS,
+    add_server, app, check_servers, db, purge_idle_devices, render_metrics, AppState, Limits,
+    NewServer, DEVICE_IDLE_SECS,
 };
 
 #[tokio::test]
@@ -54,6 +54,8 @@ async fn full_flow_on_postgres() {
     )
     .await
     .expect("add_server on postgres");
+    let warnings = check_servers(&pool).await.unwrap();
+    assert!(warnings.iter().all(|(id, _)| id != &server_id));
 
     let state = AppState::new(pool.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
