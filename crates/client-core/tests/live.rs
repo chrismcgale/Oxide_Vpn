@@ -1,23 +1,31 @@
 //! The real host operations: routes, kill switch and teardown, in a private network namespace.
 //!
-//! These tests change the network configuration of the namespace that they run in, so they are
-//! `ignored` by default. Run them in a new namespace. No root is necessary if the system permits
+//! These tests change the network configuration of the namespace that they run in, and one of them
+//! mounts over `/etc`. So they are `ignored` by default. Run them in new namespaces. No root is necessary if the system permits
 //! unprivileged user namespaces:
 //!
 //! ```text
-//! unshare -Urn cargo test -p oxide-client-core --test live -- --ignored --test-threads=1
+//! unshare -Urnm cargo test -p oxide-client-core --test live -- --ignored --test-threads=1
 //! ```
 #![cfg(target_os = "linux")]
+
+#[path = "common/private_dns.rs"]
+mod private_dns;
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::process::Command;
 use std::time::Duration;
 
-use oxide_client_core::{release_kill_switch, run_tunnel, ReconnectPolicy, TunnelOutcome};
+use oxide_client_core::{
+    recover_from_crash, release_kill_switch, run_supervised, run_tunnel, ConnectRequest,
+    ReconnectPolicy, TunnelOutcome,
+};
 use oxide_common::killswitch::PermittedEndpoint;
 use oxide_common::{keys, Config};
-use oxide_net::killswitch;
+use oxide_control_client::ControlClient;
+use oxide_control_plane::{add_server, db, serve, AppState, NewServer};
+use oxide_net::{killswitch, TunDevice};
 use oxide_wg_core::PeerParams;
 
 const CONTROL_PLANE: &str = "198.51.100.1:8080";
@@ -278,6 +286,35 @@ async fn kill_switch_blocks_traffic_that_the_host_forwards() {
     assert!(guest.send_out() >= 50);
 }
 
+/// Start a tunnel and drop it with no teardown, like `kill -9`.
+async fn connect_and_crash() {
+    let (cfg, peers) = config("plain", "10.50.0.3:51820");
+    let (up, ready) = tokio::sync::oneshot::channel::<()>();
+    let tunnel = run_tunnel(
+        &cfg.interface,
+        peers,
+        None,
+        None,
+        std::future::pending(),
+        move |_| up.send(()).unwrap(),
+    );
+    tokio::select! {
+        r = tunnel => panic!("the tunnel did not start: {r:?}"),
+        _ = ready => {}
+    }
+}
+
+/// Wait for a condition: the interface disappears only when the last engine task ends.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no result in 10 s: {what}");
+}
+
 /// After `kill -9`, the route to the server and the IPv6 block stay. They must not stop the next
 /// connection, and `unblock` must remove them.
 #[tokio::test]
@@ -285,34 +322,127 @@ async fn kill_switch_blocks_traffic_that_the_host_forwards() {
 async fn a_crash_does_not_stop_the_next_connection() {
     underlay();
     let before = routes();
-    let connect_and_crash = || async {
-        let (cfg, peers) = config("plain", "10.50.0.3:51820");
-        let (up, ready) = tokio::sync::oneshot::channel::<()>();
-        let tunnel = run_tunnel(
-            &cfg.interface,
-            peers,
-            None,
-            None,
-            std::future::pending(),
-            move |_| up.send(()).unwrap(),
-        );
-        tokio::select! {
-            r = tunnel => panic!("the tunnel did not start: {r:?}"),
-            _ = ready => {} // the drop of `tunnel` does no teardown, like a crash
-        }
-    };
     connect_and_crash().await;
     assert!(routes().contains("10.50.0.3 via 10.50.0.1"), "{}", routes());
     connect_and_crash().await;
     release_kill_switch().await.unwrap();
-    // The interface disappears when the last engine task ends.
-    for _ in 0..50 {
-        if routes() == before {
-            return;
+    eventually("the first routes", || routes() == before).await;
+}
+
+/// The next tunnel must know that the old routes are its own: it removes them at the end, and it
+/// does not use an old gateway.
+#[tokio::test]
+#[ignore = "changes routes; run in a private network namespace"]
+async fn the_next_tunnel_removes_the_routes_of_a_crashed_one() {
+    underlay();
+    connect_and_crash().await;
+    sh("ip route replace default via 10.50.0.9").unwrap(); // the host moved to a new gateway
+    let (cfg, peers) = config("plain", "10.50.0.3:51820");
+    let (up, mut ready) = tokio::sync::watch::channel(String::new());
+    let mut stop = ready.clone();
+    let stop = async move {
+        let _ = stop.changed().await;
+    };
+    run_tunnel(&cfg.interface, peers, None, None, stop, move |_| {
+        up.send(routes()).unwrap();
+    })
+    .await
+    .unwrap();
+    let during = ready.borrow_and_update().clone();
+    assert!(during.contains("10.50.0.3 via 10.50.0.9"), "{during}");
+    let after = routes();
+    assert!(!after.contains("10.50.0.3 via"), "{after}");
+    assert!(!after.contains("unreachable"), "{after}");
+}
+
+/// A client that stops with no cleanup leaves the address of the tunnel DNS in `resolv.conf`. The
+/// next client must find a control plane that has a name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes routes and /etc; run in private network and mount namespaces"]
+async fn a_crash_does_not_stop_the_lookup_of_the_control_plane() {
+    underlay();
+    let dir = std::env::temp_dir().join("oxide-live-dns");
+    private_dns::start(&dir);
+    let pool = db::connect(&dir.join("cp.db").to_string_lossy())
+        .await
+        .unwrap();
+    let public_key = keys::public_from_secret(&keys::generate_secret()).to_base64();
+    let server = NewServer {
+        id: "a",
+        public_key: &public_key,
+        endpoint: "10.50.0.3:51820",
+        cidr: "10.8.0.0/24".parse().unwrap(),
+        country: None,
+        city: None,
+        capacity: 0,
+        dns: None,
+        obfuscation_key: None,
+        pq_public_key: None,
+        transport: None,
+        daita: false,
+    };
+    add_server(&pool, server).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { serve(listener, AppState::new(pool)).await.unwrap() });
+    let url = format!("http://{}:{port}", private_dns::NAME);
+    let account = ControlClient::new(&url).create_account().await.unwrap();
+
+    let connect_and_crash = |kill_switch: bool| {
+        let req = ConnectRequest {
+            control_plane: url.clone(),
+            control_plane_addrs: Vec::new(),
+            account: account.clone(),
+            server: None,
+            exit: None,
+            entry: None,
+            country: None,
+            city: None,
+            key_file: dir.join("device.key"),
+            mtu: None,
+            keep_system_dns: false,
+            exclude: Vec::new(),
+            measure_delay: false,
+            rekey_interval: None,
+        };
+        async move {
+            let (_stop, stop) = tokio::sync::watch::channel(false);
+            let (_identity, identity) = tokio::sync::watch::channel(0);
+            let (up, mut ready) = tokio::sync::mpsc::unbounded_channel();
+            let session = run_supervised(
+                req,
+                kill_switch,
+                ReconnectPolicy::default(),
+                stop,
+                identity,
+                move |_| up.send(()).unwrap(),
+                |_| {},
+            );
+            tokio::select! {
+                r = session => panic!("the client stopped: {r:?}"),
+                _ = ready.recv() => {}
+                () = tokio::time::sleep(Duration::from_secs(15)) => panic!("no tunnel"),
+            }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let resolv_conf = || std::fs::read_to_string(private_dns::RESOLV_CONF).unwrap();
+    let original = resolv_conf();
+    for kill_switch in [false, true] {
+        connect_and_crash(kill_switch).await;
+        assert!(resolv_conf().contains("nameserver 10.8.0.1"));
+        eventually("no interface", || sh("ip link show oxide0").is_err()).await;
     }
-    assert_eq!(routes(), before);
+
+    // The interface shows that a client operates, so its configuration must stay.
+    let tun = TunDevice::create("oxide0").unwrap();
+    recover_from_crash().await;
+    assert!(resolv_conf().contains("nameserver 10.8.0.1"));
+    drop(tun);
+    recover_from_crash().await;
+    assert_eq!(resolv_conf(), original);
+    assert!(sh("nft list table inet oxide-ks").is_ok());
+
+    release_kill_switch().await.unwrap();
 }
 
 #[tokio::test]
