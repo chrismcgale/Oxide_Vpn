@@ -354,14 +354,12 @@ pub fn resolve_registration(
         ),
         None => None,
     };
-    // The server tells us which transport it expects; an unknown/absent value falls back to
-    // the config back-compat rule (obfs if a key is present, else plain) via `transport_kind`.
+    // The server tells us which transport it expects. Without one, the back-compat rule of
+    // `transport_kind` applies (obfs if there is a key, else plain).
     let transport = match reg.transport.as_deref() {
-        Some("plain") => TransportKind::Plain,
-        Some("obfs") => TransportKind::Obfs,
-        Some("quic") => TransportKind::Quic,
-        Some("mimic") => TransportKind::Mimic,
-        _ => TransportKind::default(),
+        Some(name) => TransportKind::from_label(name)
+            .with_context(|| format!("the server has an unknown transport: {name}"))?,
+        None => TransportKind::default(),
     };
     let iface = InterfaceConfig {
         private_key: device_key,
@@ -1175,7 +1173,7 @@ async fn sleep_or_stop(wait: Duration, stop: &mut tokio::sync::watch::Receiver<b
 /// Load the device private key from `path`, or generate and persist one (0600).
 pub fn load_or_create_key(path: &Path) -> Result<SecretKey> {
     if path.exists() {
-        let text = std::fs::read_to_string(path)
+        let text = secret_file::read_to_string(path)
             .with_context(|| format!("reading key file {}", path.display()))?;
         return text.trim().parse().context("parsing device key");
     }

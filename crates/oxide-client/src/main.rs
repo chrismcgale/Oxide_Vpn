@@ -14,7 +14,7 @@ use oxide_client_core::{
     keep_registered, release_kill_switch, resolve_mesh, run_supervised, run_tunnel, ConnEvent,
     ConnectRequest, MeshRequest, ReconnectPolicy, RENEW_INTERVAL,
 };
-use oxide_common::{keys, Config, SecretKey};
+use oxide_common::{keys, Config, InterfaceConfig, SecretKey};
 use oxide_control_client::ControlClient;
 use oxide_net::shutdown_signal;
 use oxide_wg_core::PeerParams;
@@ -60,7 +60,7 @@ enum Cmd {
         city: Option<String>,
         #[arg(long, default_value = "device.key")]
         key_file: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_parser = mtu_range())]
         mtu: Option<u32>,
         /// Block all non-tunnel traffic, also during a reconnect. The block stays if this
         /// program fails; Ctrl-C (or SIGTERM) removes it, and so does `oxide-client unblock`.
@@ -86,7 +86,7 @@ enum Cmd {
         endpoint: String,
         #[arg(long, default_value = "device.key")]
         key_file: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_parser = mtu_range())]
         mtu: Option<u32>,
     },
     /// Remove the kill switch, the routes and the DNS configuration that a killed client left.
@@ -111,6 +111,11 @@ enum Cmd {
     Genkey,
     /// Read a private key (base64) on stdin, print its public key, like `wg pubkey`.
     Pubkey,
+}
+
+fn mtu_range() -> clap::builder::RangedI64ValueParser<u32> {
+    let range = i64::from(InterfaceConfig::MIN_MTU)..=i64::from(InterfaceConfig::MAX_MTU);
+    clap::value_parser!(u32).range(range)
 }
 
 #[tokio::main]

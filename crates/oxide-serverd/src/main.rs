@@ -73,7 +73,7 @@ enum Cmd {
         /// Server id to register (e.g. `us-nyc-1`).
         #[arg(long)]
         id: String,
-        /// This server's public UDP endpoint clients dial, `host:port`.
+        /// This server's public endpoint that clients dial, `IP:port` (IPv6: `[address]:port`).
         #[arg(long)]
         endpoint: String,
         /// Tunnel subnet.
@@ -362,6 +362,7 @@ async fn run(config_path: PathBuf) -> Result<()> {
         .interface
         .listen_port
         .context("server config must set interface.listen_port")?;
+    let pq_seed = decode_pq_seed(&cfg.interface)?;
     if let Err(e) = sysctl::raise_file_limit() {
         warn!(error = %e, "could not raise the limit of open files");
     }
@@ -425,13 +426,6 @@ async fn run(config_path: PathBuf) -> Result<()> {
         engine
     };
 
-    // Decode the post-quantum private seed (if any) so we can decapsulate each device's
-    // ciphertext into its PSK during reconcile.
-    let pq_seed: Option<Vec<u8>> = cfg
-        .interface
-        .pq_private_seed
-        .as_ref()
-        .and_then(|s| B64.decode(s).ok());
     if pq_seed.is_some() {
         info!("post-quantum enabled (server will derive per-peer PSKs)");
     }
@@ -466,6 +460,20 @@ async fn run(config_path: PathBuf) -> Result<()> {
     }
     // TUN device is dropped here, removing the interface and its routes.
     Ok(())
+}
+
+/// The post-quantum private seed, to decapsulate each device's ciphertext into its PSK. A bad seed
+/// is an error: without it the server has no post-quantum keys, and those clients cannot connect.
+fn decode_pq_seed(iface: &InterfaceConfig) -> Result<Option<Vec<u8>>> {
+    let Some(text) = &iface.pq_private_seed else {
+        return Ok(None);
+    };
+    let seed = B64
+        .decode(text.trim())
+        .ok()
+        .filter(|seed| oxide_pq::public_from_seed(seed).is_some())
+        .context("pq_private_seed is not a valid seed (make one with `oxide-serverd pq-genkey`)")?;
+    Ok(Some(seed))
 }
 
 /// Build the server-side [`Transport`] the config selects, binding/listening on
@@ -838,5 +846,28 @@ mod tests {
 
         relays.sync(Vec::new()).await;
         assert!(!reaches(port, &exit_b).await, "a removed route still works");
+    }
+
+    #[test]
+    fn a_bad_pq_seed_is_an_error() {
+        let decode = |seed: Option<&str>| {
+            let seed = seed.map_or(String::new(), |s| format!("pq_private_seed = \"{s}\""));
+            let cfg = Config::from_toml_str(&format!(
+                "[interface]
+                 private_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"
+                 address = \"10.8.0.1/24\"
+                 {seed}
+                 [[peer]]
+                 public_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"
+                 allowed_ips = [\"10.8.0.2/32\"]"
+            ));
+            decode_pq_seed(&cfg.unwrap().interface)
+        };
+        assert!(decode(None).unwrap().is_none());
+        let (seed, _) = oxide_pq::generate();
+        let text = B64.encode(&seed);
+        assert_eq!(decode(Some(&text)).unwrap(), Some(seed));
+        assert!(decode(Some("not base64")).is_err());
+        assert!(decode(Some(&text[..40])).is_err());
     }
 }

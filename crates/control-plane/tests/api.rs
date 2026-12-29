@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use oxide_common::account::is_valid_account_number;
+use oxide_common::api::AdminAddServerRequest;
 use oxide_common::keys::{generate_secret, public_from_secret};
 use oxide_control_client::ControlClient;
 use oxide_control_plane::{
@@ -292,8 +293,8 @@ async fn metrics_report_counts_and_load() {
             city: None,
             capacity: 250,
             dns: None,
-            obfuscation_key: Some("b2Jmcw=="),
-            pq_public_key: Some("cGtwcQ=="),
+            obfuscation_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            pq_public_key: Some(&pq_key()),
             transport: Some("quic"),
             daita: true,
         },
@@ -501,7 +502,7 @@ async fn admin_provisioning_endpoint() {
         city: None,
         capacity: 50,
         dns: Some("10.8.0.1".into()),
-        obfuscation_key: None,
+        obfuscation_key: Some(generate_secret().to_base64()),
         pq_public_key: None,
         transport: Some("quic".into()),
         daita: true,
@@ -713,9 +714,10 @@ async fn admin_read_endpoints_and_byte_accounting() {
     // and assert the admin fleet view + overview reflect reset-safe totals and feature adoption.
     let pool = db::connect(&temp_db_path()).await.unwrap();
     let mut tokens = std::collections::HashMap::new();
+    let (pq, key) = (pq_key(), generate_secret().to_base64());
     for (id, transport, daita, pq, obfs) in [
-        ("s-quic", Some("quic"), true, Some("cGtwcQ=="), None),
-        ("s-plain", None, false, None, Some("b2Jmcw==")),
+        ("s-quic", Some("quic"), true, Some(&*pq), Some(&*key)),
+        ("s-plain", None, false, None, None),
     ] {
         let pubk = public_from_secret(&generate_secret()).to_base64();
         let t = add_server(
@@ -792,13 +794,13 @@ async fn admin_read_endpoints_and_byte_accounting() {
     assert_eq!(quic.decoy_forwards, 3);
     assert!(quic.daita);
     assert!(quic.post_quantum);
-    assert!(!quic.stealth);
+    assert!(quic.stealth); // has an obfuscation key
     assert!(quic.healthy);
     assert!(quic.last_heartbeat_secs.is_some());
 
     let plain = servers.iter().find(|s| s.id == "s-plain").unwrap();
     assert_eq!(plain.tx_bytes_total, 700);
-    assert!(plain.stealth); // has an obfuscation key
+    assert!(!plain.stealth);
     assert!(!plain.post_quantum);
     assert_eq!(plain.transport, None);
 
@@ -834,7 +836,7 @@ async fn reregistration_updates_pq_ciphertext_for_rekey() {
             capacity: 0,
             dns: None,
             obfuscation_key: None,
-            pq_public_key: Some("cGtwcQ=="),
+            pq_public_key: Some(&pq_key()),
             transport: None,
             daita: false,
         },
@@ -1212,4 +1214,80 @@ async fn serve_state(state: AppState) -> String {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { serve(listener, state).await.unwrap() });
     format!("http://{addr}")
+}
+
+/// The base64 text of 1184 zero bytes, the size of a post-quantum public key.
+fn pq_key() -> String {
+    format!("{}=", "A".repeat(1579))
+}
+
+/// A bad server must not get into the database, because each client gets the list.
+#[tokio::test]
+async fn a_bad_server_is_refused() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let state = AppState::new(pool).with_admin_token(Some("admin".into()));
+    let cc = ControlClient::new(&serve_state(state).await);
+    let key = public_from_secret(&generate_secret()).to_base64();
+    let good = AdminAddServerRequest {
+        id: "ca-1".into(),
+        public_key: key.clone(),
+        endpoint: "[2001:db8::1]:51820".into(),
+        cidr: "10.8.0.0/24".into(),
+        country: None,
+        city: None,
+        capacity: 0,
+        dns: None,
+        obfuscation_key: None,
+        pq_public_key: None,
+        transport: None,
+        daita: false,
+    };
+    type Change = fn(&mut AdminAddServerRequest);
+    let changes: [(&str, Change); 14] = [
+        ("empty id", |s| s.id = String::new()),
+        ("quote in id", |s| s.id = "a\"b".into()),
+        ("key", |s| s.public_key = "notakey".into()),
+        ("name", |s| s.endpoint = "vpn.example.com:51820".into()),
+        ("no port", |s| s.endpoint = "203.0.113.1".into()),
+        ("port 0", |s| s.endpoint = "203.0.113.1:0".into()),
+        ("subnet", |s| s.cidr = "10.8.0.0/31".into()),
+        ("dns", |s| s.dns = Some("dns.example.com".into())),
+        ("obfuscation key", |s| s.obfuscation_key = Some("x".into())),
+        ("pq key", |s| s.pq_public_key = Some("cGtwcQ==".into())),
+        ("transport", |s| s.transport = Some("tls".into())),
+        ("no stealth key", |s| s.transport = Some("quic".into())),
+        ("DAITA with plain", |s| s.daita = true),
+        ("newline in city", |s| s.city = Some("a\nb".into())),
+    ];
+    for (what, change) in changes {
+        let mut bad = good.clone();
+        change(&mut bad);
+        let refused = cc.admin_add_server("admin", &bad).await;
+        let refused = refused.expect_err(what).to_string();
+        assert!(refused.contains("400"), "{what}: {refused}");
+    }
+    cc.admin_add_server("admin", &good).await.unwrap();
+}
+
+/// A bad row from an older version must not stop the clients of the other servers.
+#[tokio::test]
+async fn a_bad_row_does_not_hide_the_other_servers() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let key = public_from_secret(&generate_secret()).to_base64();
+    for id in ["bad", "good"] {
+        add_server(&pool, plain_server(id, &key, "10.1.0.0/24"))
+            .await
+            .unwrap();
+    }
+    pool.execute(
+        "UPDATE servers SET public_key = 'notakey' WHERE id = 'bad'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let cc = ControlClient::new(&serve_state(AppState::new(pool)).await);
+    let account = cc.create_account().await.unwrap();
+    let servers = cc.list_servers(&account).await.unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].id, "good");
 }

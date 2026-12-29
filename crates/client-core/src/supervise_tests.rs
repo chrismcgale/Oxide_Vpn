@@ -315,8 +315,8 @@ async fn delay_breaks_a_tie_between_servers_with_equal_load() {
     let dir = TestDir::new("tie");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let near = listener.local_addr().unwrap().to_string();
-    // The probe to the first server fails: its endpoint has no port.
-    let (mut req, _, _) = control_plane_with(&dir, ["127.0.0.1", &near]).await;
+    // The probe to the first server fails: TCP cannot connect to the broadcast address.
+    let (mut req, _, _) = control_plane_with(&dir, ["255.255.255.255:9", &near]).await;
     req.measure_delay = true;
     let resolved = resolve_connection(&req).await.unwrap();
     assert_eq!(resolved.server_id.as_deref(), Some("b"));

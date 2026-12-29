@@ -29,6 +29,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ipnet::IpNet;
 use rand_core::{OsRng, RngCore};
+use subtle::ConstantTimeEq;
 use tower_http::timeout::TimeoutLayer;
 
 use oxide_common::account::{generate_account_number, is_valid_account_number};
@@ -40,7 +41,7 @@ use oxide_common::api::{
     RemoveDevicesRequest, RemoveDevicesResponse, RenewDeviceRequest, RotateTokenResponse,
     ServerConnection, ServerInfo, ServerListResponse, VersionResponse, API_VERSION,
 };
-use oxide_common::PublicKey;
+use oxide_common::{PublicKey, SecretKey, TransportKind};
 
 use db::{Db, DbRow, Val};
 use error::{ApiResult, AppError};
@@ -465,6 +466,12 @@ pub fn random_token() -> String {
     B64.encode(bytes)
 }
 
+/// Compare two tokens in a time that does not depend on their contents, so that the time of an
+/// answer does not help to guess a token. The length is not a secret.
+fn same_token(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
 fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get(AUTHORIZATION)?
@@ -560,7 +567,17 @@ fn eq_ci(field: &Option<String>, want: &str) -> bool {
 async fn load_servers(state: &AppState) -> ApiResult<Vec<ServerInfo>> {
     let sql = format!("SELECT {SERVER_COLUMNS} FROM servers ORDER BY id");
     let rows = state.pool.fetch_all(&sql, &[]).await?;
-    rows.iter().map(server_info_from_row).collect()
+    // One bad row must not stop the clients of the other servers.
+    let servers = rows
+        .iter()
+        .filter_map(|row| match server_info_from_row(row) {
+            Ok(server) => Some(server),
+            Err(e) => {
+                tracing::warn!(server = %row.text("id"), error = ?e, "skipped a bad server row");
+                None
+            }
+        });
+    Ok(servers.collect())
 }
 
 fn server_info_from_row(row: &DbRow) -> ApiResult<ServerInfo> {
@@ -1075,11 +1092,13 @@ async fn auth_server(state: &AppState, server_id: &str, headers: &HeaderMap) -> 
         .await?
         .ok_or(AppError::Unauthorized)?;
 
-    if row.text("auth_token") == token {
+    if same_token(&row.text("auth_token"), &token) {
         return Ok(());
     }
     // Accept the previous token only until its grace expiry.
-    let prev_ok = row.opt_text("prev_auth_token").as_deref() == Some(token.as_str())
+    let prev_ok = row
+        .opt_text("prev_auth_token")
+        .is_some_and(|prev| same_token(&prev, &token))
         && row
             .opt_int("prev_token_expires_at")
             .is_some_and(|exp| db::now_unix() < exp);
@@ -1107,14 +1126,13 @@ async fn list_peers(
         .await?;
     let peers = rows
         .into_iter()
-        .map(|row| {
-            let pk = row.text("public_key");
+        .filter_map(|row| {
             let ip = row.text("tunnel_ip");
-            PeerEntry {
-                public_key: PublicKey::from_str(&pk).expect("stored key valid"),
+            Some(PeerEntry {
+                public_key: PublicKey::from_str(&row.text("public_key")).ok()?,
                 allowed_ips: vec![format!("{ip}/32")],
                 pq_ciphertext: row.opt_text("pq_ciphertext"),
-            }
+            })
         })
         .collect();
     Ok(Json(PeerListResponse { peers }))
@@ -1288,7 +1306,7 @@ pub struct NewServer<'a> {
 fn auth_admin(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     let expected = state.admin_token.as_ref().ok_or(AppError::Forbidden)?;
     match bearer(headers) {
-        Some(t) if t == **expected => Ok(()),
+        Some(t) if same_token(&t, expected) => Ok(()),
         _ => Err(AppError::Forbidden),
     }
 }
@@ -1305,25 +1323,24 @@ async fn admin_add_server(
         .cidr
         .parse()
         .map_err(|_| AppError::BadRequest(format!("invalid cidr: {}", req.cidr)))?;
-    let token = add_server(
-        &state.pool,
-        NewServer {
-            id: &req.id,
-            public_key: &req.public_key,
-            endpoint: &req.endpoint,
-            cidr,
-            country: req.country.as_deref(),
-            city: req.city.as_deref(),
-            capacity: req.capacity,
-            dns: req.dns.as_deref(),
-            obfuscation_key: req.obfuscation_key.as_deref(),
-            pq_public_key: req.pq_public_key.as_deref(),
-            transport: req.transport.as_deref(),
-            daita: req.daita,
-        },
-    )
-    .await
-    .map_err(AppError::Internal)?;
+    let server = NewServer {
+        id: &req.id,
+        public_key: &req.public_key,
+        endpoint: &req.endpoint,
+        cidr,
+        country: req.country.as_deref(),
+        city: req.city.as_deref(),
+        capacity: req.capacity,
+        dns: req.dns.as_deref(),
+        obfuscation_key: req.obfuscation_key.as_deref(),
+        pq_public_key: req.pq_public_key.as_deref(),
+        transport: req.transport.as_deref(),
+        daita: req.daita,
+    };
+    server.validate().map_err(AppError::BadRequest)?;
+    let token = add_server(&state.pool, server)
+        .await
+        .map_err(AppError::Internal)?;
     Ok(Json(AdminAddServerResponse { auth_token: token }))
 }
 
@@ -1474,8 +1491,70 @@ pub async fn rotate_server_token(
     Ok(Some((new_token, TOKEN_ROTATION_GRACE_SECS)))
 }
 
+/// The size of an ML-KEM-768 public key.
+const PQ_PUBLIC_KEY_LEN: usize = 1184;
+
+impl NewServer<'_> {
+    /// Find errors before the row is in the database: each client gets these values, and they are
+    /// also in the metrics.
+    pub fn validate(&self) -> Result<(), String> {
+        let id_ok = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        if self.id.is_empty() || self.id.len() > 64 || !self.id.chars().all(id_ok) {
+            return Err("the id must have 1 to 64 characters from A-Z a-z 0-9 . _ -".into());
+        }
+        PublicKey::from_str(self.public_key).map_err(|e| format!("bad public key: {e}"))?;
+        match self.endpoint.parse::<SocketAddr>() {
+            Ok(a) if a.port() != 0 && !a.ip().is_unspecified() => {}
+            _ => {
+                return Err(format!(
+                    "bad endpoint {}: want IP:port, or [IPv6]:port. A name does not work",
+                    self.endpoint
+                ))
+            }
+        }
+        if !self.cidr.addr().is_ipv4() || self.cidr.prefix_len() > 30 {
+            return Err("the subnet must be IPv4 with a prefix of /30 or shorter".into());
+        }
+        for place in [self.country, self.city].into_iter().flatten() {
+            if place.len() > 64 || place.chars().any(char::is_control) {
+                return Err("bad country or city".into());
+            }
+        }
+        if let Some(dns) = self.dns {
+            dns.parse::<IpAddr>()
+                .map_err(|_| format!("bad dns {dns}: want an IP address"))?;
+        }
+        if let Some(key) = self.obfuscation_key {
+            SecretKey::from_str(key).map_err(|e| format!("bad obfuscation key: {e}"))?;
+        }
+        if let Some(key) = self.pq_public_key {
+            let len = B64.decode(key).map_err(|_| "bad post-quantum key")?.len();
+            if len != PQ_PUBLIC_KEY_LEN {
+                return Err(format!(
+                    "the post-quantum key has {len} bytes, not {PQ_PUBLIC_KEY_LEN}"
+                ));
+            }
+        }
+        // Without a transport, a key means `obfs`.
+        let stealth = match self.transport {
+            Some(name) => TransportKind::from_label(name)
+                .ok_or_else(|| format!("unknown transport {name}"))?
+                .is_stealth(),
+            None => self.obfuscation_key.is_some(),
+        };
+        if stealth && self.obfuscation_key.is_none() {
+            return Err("this transport needs an obfuscation key".into());
+        }
+        if self.daita && !stealth && self.obfuscation_key.is_none() {
+            return Err("DAITA needs the transport obfs, quic or mimic".into());
+        }
+        Ok(())
+    }
+}
+
 /// Insert a server row (used by the `add-server` CLI). Returns the generated auth token.
 pub async fn add_server(pool: &Db, s: NewServer<'_>) -> anyhow::Result<String> {
+    s.validate().map_err(anyhow::Error::msg)?;
     // The server takes the first usable host of its subnet as its own tunnel IP.
     let server_ip = s
         .cidr

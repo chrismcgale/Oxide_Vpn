@@ -476,6 +476,7 @@ async fn daita_carries_a_full_mtu_packet() {
     // `InterfaceConfig::mtu()` now clamps to DAITA_MAX_MTU. Pin that constant from both sides:
     // a DAITA_MAX_MTU packet must cross, and one byte more must not.
     use oxide_common::config::InterfaceConfig;
+    assert_eq!(InterfaceConfig::MAX_MTU as usize, oxide_wg_core::MAX_MTU);
     let max_mtu = InterfaceConfig::DAITA_MAX_MTU as usize;
     let obfs_key = [0x5a; 32];
     let cell_size = oxide_daita::DEFAULT_CELL_SIZE;

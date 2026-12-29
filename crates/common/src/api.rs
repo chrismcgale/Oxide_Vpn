@@ -36,7 +36,7 @@ pub struct CreateAccountResponse {
 pub struct ServerInfo {
     pub id: String,
     pub public_key: PublicKey,
-    /// Public UDP endpoint, `host:port`.
+    /// Public endpoint, `IP:port`.
     pub endpoint: String,
     #[serde(default)]
     pub country: Option<String>,
@@ -259,7 +259,7 @@ pub struct AdminAddServerRequest {
     pub id: String,
     /// WireGuard public key (base64).
     pub public_key: String,
-    /// Public UDP endpoint, `host:port`.
+    /// Public endpoint, `IP:port`.
     pub endpoint: String,
     /// Tunnel subnet CIDR, e.g. `10.8.0.0/24`.
     pub cidr: String,
@@ -301,7 +301,7 @@ pub struct RotateTokenResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminServerInfo {
     pub id: String,
-    /// Public UDP endpoint, `host:port`.
+    /// Public endpoint, `IP:port`.
     pub endpoint: String,
     #[serde(default)]
     pub country: Option<String>,
