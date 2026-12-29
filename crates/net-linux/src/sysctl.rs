@@ -39,3 +39,23 @@ pub fn relax_rp_filter(egress: &str) -> io::Result<String> {
     let _ = write(&format!("net.ipv4.conf.{egress}.rp_filter"), "2");
     Ok(prev)
 }
+
+/// Raise the limit of open files to the maximum that the system permits. Each relay client,
+/// probe and `mimic` connection uses one, and the usual limit is only 1024.
+pub fn raise_file_limit() -> io::Result<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is valid for the two calls.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        limit.rlim_cur = limit.rlim_max;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(limit.rlim_cur)
+}
