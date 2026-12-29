@@ -37,6 +37,7 @@ target/debug/oxide-control-plane --db oxide.db add-server \
     --id us-1 --public-key <server-pubkey> --endpoint 1.2.3.4:51820 --cidr 10.8.0.0/24 \
     --country US --city "New York" --capacity 500      # M3: location + capacity
 target/debug/oxide-control-plane --db oxide.db serve --listen 127.0.0.1:8080
+# Behind a TLS proxy on the same host, add: --trusted-proxy 127.0.0.1   (else all clients share one limit)
 # Client via control plane (register device, get assigned IP, connect):
 target/debug/oxide-client account --control-plane http://cp:8080          # new account number
 # Explicit server, or auto-select the least-loaded (optionally by location):
@@ -59,7 +60,7 @@ No-root tests — the whole stack is exercised in userspace (mock TUN + loopback
 in-process control plane):
 
 ```bash
-cargo test --workspace                                  # everything (19 tests)
+cargo test --workspace                                  # everything that needs no root
 cargo test -p oxide-wg-core --test tunnel               # real handshake over loopback
 cargo test -p oxide-control-plane --test api            # account/device/IP/peer API + server selection
 cargo test -p oxide-serverd --test control_plane_flow   # CP -> reconcile -> tunnel (capstone)
@@ -81,6 +82,12 @@ Client routes, kill switch and teardown against the real kernel, with no root:
 
 ```bash
 unshare -Urn cargo test -p oxide-client-core --test live -- --ignored --test-threads=1
+unshare -Urn cargo test -p oxide-agentd --test live -- --ignored
+unshare -Urn cargo test -p oxide-net-linux --test live -- --ignored   # client isolation on the server
+# Any netns script also runs with no root, after `cargo build`:
+OXIDE_SKIP_BUILD=1 unshare -Urnm bash -c 'mount -t tmpfs lab /run && exec bash scripts/netns-leak-test.sh'
+# The Postgres backend (needs a server; CI runs it):
+OXIDE_TEST_PG_URL='postgres:///oxide_cp?host=/run/postgresql' cargo test -p oxide-control-plane --test postgres -- --ignored
 ```
 
 Manual two-host verification (Milestone 1 definition of done):
@@ -99,6 +106,9 @@ Manual two-host verification (Milestone 1 definition of done):
 - **NAT table left behind after a server crash** — `sudo nft delete table inet oxide`.
 - **No network after a client crash or `kill -9`** — this is the kill switch, and it is deliberate: only a disconnect removes it. Run `sudo oxide-client unblock`, or press `d` in the TUI (the agent removes it also when nothing is connected). `sudo nft delete table inet oxide-ks` does the same. `unblock` also removes the `unreachable` IPv6 routes (`::/1`, `8000::/1`) that a crashed client can leave.
 - **"cannot find the control plane" with the kill switch** — an active kill switch from an earlier session blocks DNS. Run `oxide-client unblock` and connect again.
+- **"this account has its maximum of 16 devices"** — run `oxide-client remove-devices`. A device that is connected registers again by itself.
+- **A client cannot reach a private address through the server** — this is the default. Put the network in `[nat] allow` in `server.toml`. This also applies to a DNS server with a private address that is not the VPN server.
+- **`oxide-tui` says "permission denied"** — the user is not in the group `oxide` (see the README), or did not log in again after the change.
 - **Kill switch locked me out / SSH froze** — the kill switch drops all non-tunnel output. On a remote box this can cut your session. It permits only loopback, the tunnel, the server endpoint (UDP, or TCP for `mimic`), the control plane (TCP), and neighbour discovery if an endpoint is IPv6.
 - **IPv6 sites fail while connected** — the control plane gives only IPv4, so the client makes the IPv6 default route `unreachable`. Applications then use IPv4. Local-link IPv6 still works without the kill switch.
 - **DNS didn't change / reverted** — we now detect `systemd-resolved` (stub at `/run/systemd/resolve/stub-resolv.conf`) and use `resolvectl` per-link DNS + `~.` routing domain; check `resolvectl status oxide0`. If a bare NetworkManager (no resolved) manages DNS it may still reassert on a network change — NM-D-Bus backend is future work. The resolv.conf fallback applies only when resolved isn't running.
@@ -146,20 +156,21 @@ Data flow and boringtun contracts are documented at the top of `crates/wg-core/s
 - **Never hold the `Tunn` mutex across `.await`** — it's a blocking `std::sync::Mutex`; lock, run one boringtun call into a stack buffer, copy out, unlock, then await I/O.
 - **`Engine::run`'s spawned tasks must die with it** — they hold `Arc<Shared>` (and the TUN). An `AbortGuard` aborts them when `run` returns/cancels; otherwise a supervisor that drops the run future leaks the tasks and the interface (EBUSY on the next reconnect). Any new spawned engine task must be registered with that guard.
 - **The data plane must ride through a single send failure** — `outbound_loop` drops-and-continues on a send error (a firewall/kill-switch drop makes `sendto` return EPERM); it must never propagate and tear down the engine.
-- **Peer demux is by source-address cache with an all-peers fallback** (M1). A proper receiver-index table is an M2 refinement; matters once one server has many clients.
+- **Peer demux has no scan.** A handshake initiation gives the static key of the peer (`parse_handshake_anon`), and all other messages have our receiver index. Only a message that boringtun authenticates can move an endpoint. Do not add a loop over all peers: an attacker pays one datagram for it.
 - **No-logs posture:** the data plane keeps nothing on disk; never `tracing`-log secret key material (the `SecretKey` type refuses to print its bytes). Any persistence belongs in the control plane (M2+), never here.
 - **Code that outlives one connection keeps a `WeakEngineHandle`**, never an `EngineHandle`: a strong handle keeps the TUN device open, and the next connect fails with "device busy".
 - **A file with a secret in it goes through `common::secret_file`**, never `std::fs::write` and a later `chmod`: the mode must be 0600 at open.
 
 ## Privacy posture (no-logs / leak prevention)
 
-- **Kill switch** (`--kill-switch`): an nft `output` chain (policy drop) in the `inet` family, so it covers IPv4 and IPv6. **Lifetime:** active from before the first control-plane request until a deliberate disconnect. A reconnect, a server change, a tunnel error and a crash all leave it active. **Deliberate disconnect** = Ctrl-C or SIGTERM to `oxide-client`, a TUI disconnect, a stop of `oxide-agentd`, or a new connect without the option. It restores plaintext traffic. `run_tunnel` and `run_supervised` never remove the switch; only `release_kill_switch` does. The control-plane host is resolved one time, before the switch starts, and those addresses are used for the session.
+- **Kill switch** (`--kill-switch`): nft `output` and `forward` chains (policy drop) in the `inet` family, so it covers IPv4 and IPv6. **Lifetime:** active from before the first control-plane request until a deliberate disconnect. A reconnect, a server change, a tunnel error and a crash all leave it active. **Deliberate disconnect** = Ctrl-C or SIGTERM to `oxide-client`, a TUI disconnect, a stop of `oxide-agentd`, or a new connect without the option. It restores plaintext traffic. `run_tunnel` and `run_supervised` never remove the switch; only `release_kill_switch` does. The control-plane host is resolved one time, before the switch starts, and those addresses are used for the session.
 - **IPv6 with an IPv4 tunnel**: a full IPv4 tunnel with no `::/0` peer makes `::/1` and `8000::/1` unreachable, with or without the kill switch. This also applies to static configs.
 - **DNS leak protection**: while connected, `/etc/resolv.conf` is repointed at the tunnel DNS (handed out by the control plane per-server, or set in client config) and restored on disconnect. Caveat: `systemd-resolved`/NetworkManager may reclaim the file — a resolved-aware backend is future work.
 - **No-logs / RAM-only (audited 2026-07-21):** the data plane (`wg-core`, `oxide-serverd`, `net-linux`) performs **no disk writes** — peers live in RAM only. The engine logs no client PII at the default level (pubkeys/endpoints are `debug`-only). The control-plane DB stores only routing essentials (account numbers, device pubkeys, IP assignments) — no traffic/activity logs. Client-side disk writes are limited to the device key (0600) and the resolv.conf swap, both intentional and local.
 
 ## Changelog / Decisions (newest first)
 
+- **2026-12-29 — Tests that did not check.** The Postgres test returned "ok" without a database. It is now `ignored` by default, fails without `OXIDE_TEST_PG_URL`, and has a CI job with a Postgres service. It also covers the device limit, the renewal and the upgrade path. New test: `unblock` without privilege is an error. The admin API test used a `quic` server with no key, which `add-server` now refuses; its fixtures are now valid.
 - **2026-12-29 — Bad input stops at the start, with a message.** (1) `add-server` and the admin API check the id, the keys, the endpoint, the subnet, the DNS address, the transport and DAITA (status 400). One bad public key stopped `GET /v1/servers` for each account; a bad row is now skipped with a warning. (2) An endpoint must be `IP:port`. Clients never accepted a name. (3) A bad `pq_private_seed` stops `oxide-serverd`. Before, the server started with no post-quantum keys and no message. (4) An MTU above 2016 is an error in the config and for `--mtu`. (5) A client refuses a transport name that it does not know; it used `plain` before. (6) Secret files with a mode wider than 0600 give a warning when they are read. (7) Tokens are compared in constant time (`subtle`, already in the lock file).
 - **2026-12-29 — Multihop failover changes the entry.** After a lost link, only the exit was avoided, and the exit is fixed. The client now records the entry too, and selects the next one by load, `--country`, `--city` and delay. If all entries failed recently, it uses one of them again.
 - **2026-12-29 — Server resources have limits, and relays follow their routes.** A relay port was recorded before the relay started, so a failed start was never tried again, and a changed or removed route had no effect. Now each poll makes the relays the same as the routes. The relay and the decoy share one bounded flow table (`oxide_relay::Flows`, 4096 and 256 flows): a full table removes flows with no answer from the upstream, so datagrams with false sources do not remove real clients. `mimic` permits 4096 connections, 64 for each address, and closes a connection with no valid datagram after 10 s. Its queues have a limit, and a failed `accept` waits 100 ms. `oxide-serverd` raises its limit of open files to the hard limit.

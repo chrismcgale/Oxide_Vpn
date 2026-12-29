@@ -26,6 +26,27 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  postgres:
+    name: control plane on Postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: oxide_cp
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Account, device and allocation flow on Postgres
+        env:
+          OXIDE_TEST_PG_URL: postgres://postgres@localhost:5432/oxide_cp
+        run: cargo test -p oxide-control-plane --test postgres -- --ignored
+
   live-client:
     name: live client host state (root)
     runs-on: ubuntu-latest

@@ -1,10 +1,11 @@
 # Handoff
 
-> **Current status.** Branch `fix/leaks-failover-claims`, from `rearchitect-wireguard`. It fixes
-> failover with one device key, the leaks during a reconnect and on IPv6, `mimic` with the kill
-> switch, the teardown after an error, and the mode of secret files. The README and the crate docs
-> now state the limit of each claim. 204 tests, plus 4 that need a private network namespace.
-> `scripts/netns-leak-test.sh` is new; it must pass in CI before a merge. The sections below this
+> **Current status.** Branch `feat/followups`. It corrects the 18 findings of an external security
+> review, and the README claims that the code did not support. The newest entries of the SKILL
+> changelog have the details, and the options for operators (`--trusted-proxy`, `[nat] allow`,
+> `--socket-group`). It also has multihop over IPv6, a tie by delay between servers, a rotation of
+> the post-quantum key with no lost traffic, and the DAITA queue limit. The live scripts pass in
+> unprivileged namespaces. They must pass in CI (as root) before a merge. The sections below this
 > block are history.
 
 ## Next work (ranked by value)
@@ -17,9 +18,9 @@
 3. **Data-plane throughput.** 1.6 Gbit/s on one stream. Batch UDP I/O (`recvmmsg` and
    `sendmmsg`, UDP GSO and GRO), and use a multi-queue TUN with one worker per queue.
    Compare against kernel WireGuard in `netns-bench.sh` (needs the `wireguard` module).
-4. **Fuzzing.** `cargo-fuzz` targets for every parser that reads untrusted bytes: obfs
-   decode, the QUIC Initial authentication, `parse_recv_index`, DAITA cell decode, and the
-   control-plane JSON. Add a short fuzz run to CI.
+4. **Fuzzing.** `wg-core/tests/untrusted_input.rs` changes valid datagrams at random and gives
+   them to the decoders and to a running engine. It has no coverage feedback. Add `cargo-fuzz`
+   targets for the obfs, QUIC Initial and DAITA decoders, and a short run in CI.
 5. **Presentation.** Merge to `main`, add a LICENSE, set the GitHub description and
    topics, attach release binaries, and record the TUI (asciinema) for the README.
 
@@ -61,7 +62,7 @@
   netns/root scripts myself; write them carefully and have the user run them (that live pass
   caught 3 real bugs unit tests missed, so it's worth it).
 - Live Postgres: `OXIDE_TEST_PG_URL='postgres:///oxide_cp?host=/run/postgresql' cargo test -p
-  oxide-control-plane --test postgres`.
+  oxide-control-plane --test postgres -- --ignored`.
 - **Invariants (don't regress):** never hold the boringtun `Tunn` `std::sync::Mutex` across
   `.await`; `Engine::run`'s spawned tasks must be registered with its `AbortGuard`;
   `outbound_loop` drops-and-continues on a send error (never propagate); `wg-core` knows

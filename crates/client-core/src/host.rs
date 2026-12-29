@@ -66,8 +66,8 @@ pub(crate) async fn recover(nl: &Netlink) -> Result<()> {
     dns::recover().context("restoring the DNS configuration")
 }
 
-/// Remove the kill switch, and the routes and DNS configuration that a crashed client can leave. Call this only
-/// when the user disconnects: `run_tunnel` and `run_supervised` leave the kill switch active.
+/// Remove the kill switch, and the routes and DNS configuration that a crashed client can leave.
+/// Call this only when the user disconnects: `run_tunnel` and `run_supervised` leave the kill switch active.
 /// Idempotent.
 pub async fn release_kill_switch() -> Result<()> {
     killswitch::disable().context("removing the kill switch")?;
