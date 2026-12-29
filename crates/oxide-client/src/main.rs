@@ -52,8 +52,10 @@ enum Cmd {
         /// Entry server id for multihop (defaults to an auto-selected server != exit).
         #[arg(long)]
         entry: Option<String>,
+        /// Country of the server, or of the entry if there is an --exit.
         #[arg(long)]
         country: Option<String>,
+        /// City of the server, or of the entry if there is an --exit.
         #[arg(long)]
         city: Option<String>,
         #[arg(long, default_value = "device.key")]

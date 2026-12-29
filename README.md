@@ -31,7 +31,7 @@ devices, routes and nftables rules. They need root, and CI runs them.
 | `netns-split-test.sh` | Excluded networks go around the tunnel. |
 | `netns-reconnect-test.sh` | The client finds that one server does not answer, and tries again. |
 | `netns-leak-test.sh` | Server A dies and traffic continues through server B. A capture of the client's underlay fails on any packet, IPv4 or IPv6, that is not permitted. |
-| `netns-newidentity-test.sh` | "New identity" gives a new device key and selects a different exit. |
+| `netns-newidentity-test.sh` | "New identity" gives a new device key and, with automatic selection, a different exit. |
 | `netns-ipv6-test.sh` | WireGuard runs over an IPv6 underlay. |
 | `netns-rekey-test.sh` | The post-quantum key changes on a live tunnel, with a 2 s server poll. |
 | `netns-interop-test.sh` | Oxide connects to Linux kernel WireGuard, in both directions. |
@@ -89,7 +89,7 @@ The project page on the portfolio site is
 |---------|--------------|-------|
 | Full tunnel | IPv4 goes to the server, which applies NAT. A client can use the internet and the DNS service of the server. It cannot use the private networks of the server, its other services, or other clients (`[nat] allow` and `client_to_client` permit them). | The control plane gives only IPv4 addresses. The client makes the IPv6 default route unreachable, so IPv6 does not go around the tunnel. Networks on the local link stay direct. |
 | Kill switch (`--kill-switch`) | An nftables rule set drops all other IPv4 and IPv6 traffic that the host sends or forwards (containers, virtual machines). It is active before the first request and across each reconnect, server change, error and crash. | Off by default. Without it, traffic uses the normal route during a reconnect. The first DNS lookup of the control plane occurs before it starts. DHCP and ARP are not blocked. While it is active, networks behind the host cannot reach each other through the host. |
-| Reconnect | A new server after a lost link, with backoff. The client chooses the lowest load, and then the shortest delay. The device key can stay the same. | WireGuard needs up to 150 s to show that an active link is dead. The kill switch blocks the delay probes, so with it the first of the equal servers is used. |
+| Reconnect | A new server after a lost link, with backoff. The client chooses the lowest load, and then the shortest delay. With multihop the exit stays, and the client changes the entry. The device key can stay the same. | WireGuard needs up to 150 s to show that an active link is dead. The kill switch blocks the delay probes, so with it the first of the equal servers is used. |
 | DNS | A full tunnel always changes the resolver, through `systemd-resolved` or `/etc/resolv.conf`, to the DNS address of the server. | If the operator gives no DNS address, the client uses the tunnel address of the server. DNS fails if there is no resolver, but it does not leak. `--keep-system-dns` turns this off. A NetworkManager setup without `systemd-resolved` can put its own server back. |
 | Split tunnel | Include or exclude networks. | By address, not by application. Not with the kill switch. |
 
