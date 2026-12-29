@@ -40,6 +40,7 @@ An application can protect its plaintext after the exit with TLS or a similar pr
 | Controls one multihop server | The entry has no plaintext. The exit has no client address. | `multihop_flow.rs` |
 | Blocks WireGuard by its header or packet sizes | `obfs`, `quic` or `mimic` changes the outer format. | Codec and loopback tests. No test against a real filter. |
 | Sends probes to find servers | `quic` gives no answer without a valid token, or the answer of a decoy. | Transport and decoy tests |
+| Uses an account to reach the networks behind the server, its services, or other clients | The nftables rules of `[nat]` drop private, link-local and multicast destinations, new connections to the server itself (not ICMP and DNS), and traffic between clients. `[nat] allow` and `client_to_client` open them. A server with no `[nat]` section has no such rules. | `net-linux/tests/live.rs` |
 | Reads secret files as another local user | Files have mode 0600 from the moment that they are opened. | `secret_file.rs`, `provision_mode.rs` |
 
 ## What Oxide does not protect against

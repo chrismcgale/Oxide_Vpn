@@ -381,7 +381,12 @@ async fn run(config_path: PathBuf) -> Result<()> {
         };
         sysctl::enable_ip_forward().context("enabling ip_forward")?;
         sysctl::relax_rp_filter(&egress).context("relaxing rp_filter")?;
-        nat::enable_masquerade(IFNAME, &egress).context("installing nftables masquerade")?;
+        let access = nat::ClientAccess {
+            allow: natcfg.allow.clone(),
+            client_to_client: natcfg.client_to_client,
+        };
+        nat::enable_masquerade(IFNAME, &egress, &access)
+            .context("installing the nftables rules")?;
         info!(egress = %egress, "NAT masquerade enabled (full-tunnel egress)");
         nat_egress = Some(egress);
     }

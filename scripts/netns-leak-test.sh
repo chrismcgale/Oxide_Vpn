@@ -155,6 +155,7 @@ listen_port = $port
 $stealth
 [nat]
 egress = "eth0"
+allow = ["10.60.0.0/24", "10.70.0.0/24"] # the networks of this test have private addresses
 [control_plane]
 url = "$CPURL"
 server_id = "$id"
