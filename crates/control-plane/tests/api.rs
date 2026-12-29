@@ -4,11 +4,13 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use oxide_common::account::is_valid_account_number;
-use oxide_common::api::AdminAddServerRequest;
+use oxide_common::api::{AdminAddServerRequest, MeshRegisterRequest, RegisterDeviceRequest};
 use oxide_common::keys::{generate_secret, public_from_secret};
+use oxide_common::PublicKey;
 use oxide_control_client::ControlClient;
 use oxide_control_plane::{
-    add_server, app, db, purge_idle_devices, serve, AppState, Limits, NewServer, DEVICE_IDLE_SECS,
+    add_server, app, check_servers, db, purge_idle_devices, serve, AppState, Limits, NewServer,
+    DEVICE_IDLE_SECS,
 };
 
 /// A heartbeat carrying just load + bandwidth (DAITA/demux counters default to 0).
@@ -1192,6 +1194,101 @@ async fn one_address_cannot_make_many_accounts() {
     assert!(refused.to_string().contains("429"), "{refused}");
 }
 
+/// With more accounts, one address must still not be able to use all the addresses of a server.
+#[tokio::test]
+async fn one_address_cannot_make_many_devices() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let server_key = public_from_secret(&generate_secret()).to_base64();
+    add_server(&pool, plain_server("a", &server_key, "10.1.0.0/24"))
+        .await
+        .unwrap();
+    let limits = Limits {
+        devices: 4,
+        new_devices_per_day: 10,
+        ..Limits::default()
+    };
+    let state = AppState::new(pool)
+        .with_limits(limits)
+        .with_trusted_proxies(vec!["127.0.0.1/32".parse().unwrap()]);
+    let url = serve_state(state).await;
+    let http = reqwest::Client::new();
+    let register = |account: String, mesh: bool, public_key: PublicKey, client: &'static str| {
+        let request = if mesh {
+            let endpoint = "192.0.2.1:51820".into();
+            http.post(format!("{url}/v1/mesh/register"))
+                .json(&MeshRegisterRequest {
+                    public_key,
+                    endpoint,
+                })
+        } else {
+            http.post(format!("{url}/v1/devices"))
+                .json(&RegisterDeviceRequest {
+                    public_key,
+                    server_id: "a".into(),
+                    pq_ciphertext: None,
+                })
+        };
+        let request = request
+            .bearer_auth(account)
+            .header("x-forwarded-for", client);
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    let new_key = || public_from_secret(&generate_secret());
+    let cc = ControlClient::new(&url);
+    let accounts = [
+        cc.create_account().await.unwrap(),
+        cc.create_account().await.unwrap(),
+        cc.create_account().await.unwrap(),
+    ];
+    let first = new_key();
+    for i in 0..10 {
+        let key = if i == 0 { first } else { new_key() };
+        let account = accounts[i / 4].clone();
+        assert_eq!(register(account, i > 7, key, "203.0.113.1").await, 200);
+    }
+    let last = || accounts[2].clone();
+    for mesh in [false, true] {
+        assert_eq!(register(last(), mesh, new_key(), "203.0.113.1").await, 429);
+        assert_eq!(register(last(), mesh, new_key(), "203.0.113.2").await, 200);
+    }
+    // A known device can register again.
+    let known = register(accounts[0].clone(), false, first, "203.0.113.1");
+    assert_eq!(known.await, 200);
+}
+
+/// A caller with no correct token must not cost a database request each time. This must not stop
+/// a server behind the same proxy.
+#[tokio::test]
+async fn the_server_api_limits_the_requests_that_fail() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let key = public_from_secret(&generate_secret()).to_base64();
+    let token = add_server(&pool, plain_server("a", &key, "10.1.0.0/24"))
+        .await
+        .unwrap();
+    let url = serve_state(AppState::new(pool)).await;
+    let cc = ControlClient::new(&url);
+    cc.fetch_peers("a", &token).await.unwrap();
+
+    let http = reqwest::Client::new();
+    // A heartbeat with no body gets its error before the token check, and must not make its token
+    // correct.
+    for i in 0..100 {
+        let answer = http
+            .post(format!("{url}/v1/internal/servers/a/heartbeat"))
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_client_error());
+        assert_eq!(answer.status() == 429, i >= 60, "request {i}");
+    }
+    let refused = cc.fetch_peers("a", "wrong").await.unwrap_err();
+    assert!(refused.to_string().contains("429"), "{refused}");
+    for _ in 0..100 {
+        cc.fetch_peers("a", &token).await.unwrap();
+    }
+}
+
 fn plain_server<'a>(id: &'a str, public_key: &'a str, cidr: &str) -> NewServer<'a> {
     NewServer {
         id,
@@ -1243,7 +1340,7 @@ async fn a_bad_server_is_refused() {
         daita: false,
     };
     type Change = fn(&mut AdminAddServerRequest);
-    let changes: [(&str, Change); 14] = [
+    let changes: [(&str, Change); 15] = [
         ("empty id", |s| s.id = String::new()),
         ("quote in id", |s| s.id = "a\"b".into()),
         ("key", |s| s.public_key = "notakey".into()),
@@ -1252,6 +1349,9 @@ async fn a_bad_server_is_refused() {
         ("port 0", |s| s.endpoint = "203.0.113.1:0".into()),
         ("subnet", |s| s.cidr = "10.8.0.0/31".into()),
         ("dns", |s| s.dns = Some("dns.example.com".into())),
+        ("dns at the endpoint", |s| {
+            s.dns = Some("2001:db8::1".into())
+        }),
         ("obfuscation key", |s| s.obfuscation_key = Some("x".into())),
         ("pq key", |s| s.pq_public_key = Some("cGtwcQ==".into())),
         ("transport", |s| s.transport = Some("tls".into())),
@@ -1267,6 +1367,35 @@ async fn a_bad_server_is_refused() {
         assert!(refused.contains("400"), "{what}: {refused}");
     }
     cc.admin_add_server("admin", &good).await.unwrap();
+}
+
+/// An operator must know about old rows that a client cannot use, and about a missing resolver.
+#[tokio::test]
+async fn the_control_plane_warns_about_old_servers() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let key = public_from_secret(&generate_secret()).to_base64();
+    for id in ["bad-dns", "good", "name", "no-dns"] {
+        let mut server = plain_server(id, &key, "10.1.0.0/24");
+        server.dns = (id != "no-dns").then_some("10.1.0.1");
+        add_server(&pool, server).await.unwrap();
+    }
+    for sql in [
+        "UPDATE servers SET dns = 'resolver.example' WHERE id = 'bad-dns'",
+        "UPDATE servers SET endpoint = 'vpn.example:51820' WHERE id = 'name'",
+    ] {
+        pool.execute(sql, &[]).await.unwrap();
+    }
+    let warnings = check_servers(&pool).await.unwrap();
+    let expected = [
+        ("bad-dns", "bad dns resolver.example"),
+        ("name", "bad endpoint vpn.example:51820"),
+        ("no-dns", "Run a DNS resolver"),
+    ];
+    assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+    for ((id, problem), (expected_id, text)) in warnings.iter().zip(expected) {
+        assert_eq!(id, expected_id);
+        assert!(problem.contains(text), "{problem}");
+    }
 }
 
 /// A bad row from an older version must not stop the clients of the other servers.

@@ -349,6 +349,10 @@ async fn provision(a: ProvisionArgs) -> Result<()> {
         println!("  post-quantum: on");
     }
     println!(
+        "  DNS: the clients use {dns}. Run a DNS resolver on that address (Oxide has none), or \
+         they cannot resolve names."
+    );
+    println!(
         "Start it (needs root):  sudo oxide-serverd up --config {}",
         a.out.display()
     );

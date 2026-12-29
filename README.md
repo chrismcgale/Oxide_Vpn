@@ -115,8 +115,8 @@ Prometheus metrics. It uses SQLite, or Postgres if more than one node shares the
 
 - It serves plain HTTP. Put it behind a TLS proxy, because it is the root of trust for the server
   keys. Start it with `--trusted-proxy <proxy address>`. Without this option, all clients behind the
-  proxy share the limits of 60 requests each minute and 10 new accounts each hour. The VPN servers
-  have no request limit.
+  proxy share the limits of 60 requests each minute, 10 new accounts each hour and 64 new devices
+  each day. For the VPN servers, the limit applies only to requests that fail.
 - An account can have 16 VPN devices and 32 mesh devices. A device with no use for 30 days goes
   away. `oxide-client remove-devices` removes devices immediately.
 - It knows the account, the devices, the current server and the source address of each request.
@@ -124,7 +124,10 @@ Prometheus metrics. It uses SQLite, or Postgres if more than one node shares the
   0600. They are not encrypted. For a file that you make yourself, Oxide gives a warning if other
   users can read it.
 - A server needs an IP address as its endpoint, not a name. `add-server` refuses a name, a bad key
-  and a transport without its key.
+  and a transport without its key. At the start, the control plane gives a warning for each old
+  server that clients cannot use.
+- Oxide has no DNS resolver. Run one on the tunnel address of each server, or give a different
+  address with `add-server --dns`. Without a resolver, the clients cannot resolve names.
 
 ### Privacy features
 

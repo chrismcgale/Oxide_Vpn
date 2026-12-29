@@ -1,11 +1,11 @@
 //! Request limits by client address.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use ipnet::IpNet;
 
 /// Entries that a limiter can hold. At this number it starts again with an empty table: a person
@@ -41,6 +41,15 @@ impl Limiter {
         }
     }
 
+    /// Whether the client is at the limit now. Does not count a request.
+    fn is_full(&self, ip: IpAddr, now: Instant) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .get(&client_key(ip))
+            .is_some_and(|w| w.count >= self.max && now.duration_since(w.start) <= self.window)
+    }
+
     /// Count a request from `ip` at `now`. False if the client is over the limit.
     pub fn allow(&self, ip: IpAddr, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
@@ -67,6 +76,44 @@ impl Limiter {
         }
         w.count += 1;
         true
+    }
+}
+
+/// The limit for the API of the VPN servers. A server with a correct token has no limit, also if
+/// a different client behind the same proxy fails.
+pub struct ServerAuth {
+    failures: Limiter,
+    /// Tokens that were correct. Only a real server can add one, so the set stays small.
+    correct: Mutex<HashSet<String>>,
+}
+
+impl ServerAuth {
+    pub fn new(max_failures: u32, window: Duration) -> Self {
+        ServerAuth {
+            failures: Limiter::new(max_failures, window),
+            correct: Mutex::default(),
+        }
+    }
+
+    /// Whether to look at a request at all. A refused one does not cost a database request.
+    pub fn allow(&self, client: IpAddr, token: Option<&str>, now: Instant) -> bool {
+        let known = token.is_some_and(|t| self.correct.lock().unwrap().contains(t));
+        known || !self.failures.is_full(client, now)
+    }
+
+    /// Record the answer to a request that [`Self::allow`] let through.
+    pub fn record(&self, client: IpAddr, token: Option<String>, status: StatusCode, now: Instant) {
+        // Success needs a correct token. A bad request can get its error before the token check.
+        if status.is_success() {
+            self.correct.lock().unwrap().extend(token);
+        } else if status.is_client_error() {
+            if status == StatusCode::UNAUTHORIZED {
+                if let Some(token) = token {
+                    self.correct.lock().unwrap().remove(&token);
+                }
+            }
+            self.failures.allow(client, now);
+        }
     }
 }
 
