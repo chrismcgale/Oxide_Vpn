@@ -22,7 +22,7 @@ use base64::Engine as _;
 use ipnet::IpNet;
 use tracing::{debug, info, warn};
 
-use oxide_common::api::RegisterDeviceResponse;
+use oxide_common::api::{RegisterDeviceResponse, ServerInfo};
 use oxide_common::killswitch::PermittedEndpoint;
 use oxide_common::{keys, secret_file, InterfaceConfig, PublicKey, SecretKey, TransportKind};
 use oxide_control_client::ControlClient;
@@ -35,7 +35,7 @@ pub mod reconnect;
 pub mod split;
 #[cfg(test)]
 mod supervise_tests;
-pub use host::release_kill_switch;
+pub use host::{recover_from_crash, release_kill_switch};
 use host::{Host, HostState, SystemHost};
 pub use reconnect::{ConnEvent, ConnInfo, ReconnectPolicy, TunnelOutcome};
 
@@ -60,9 +60,14 @@ pub struct ConnectRequest {
     pub city: Option<String>,
     pub key_file: PathBuf,
     pub mtu: Option<u32>,
+    /// Do not change the DNS configuration. The queries can then go around the tunnel.
+    pub keep_system_dns: bool,
     /// Server ids to avoid when auto-selecting (used on reconnect to skip a just-failed
     /// server). Ignored when an explicit `server`/`exit` is set.
     pub exclude: Vec<String>,
+    /// Break a tie between servers with equal load by a TCP probe to each. The kill switch blocks
+    /// these probes, so [`run_supervised`] turns this off when the switch is on.
+    pub measure_delay: bool,
     /// If set (and the connection is post-quantum + single-hop), rotate the PQ-derived PSK on
     /// this interval — re-encapsulate to the server's PQ key, re-register
     /// the fresh ciphertext, and swap the peer's PSK in place (no reconnect). `None` = off.
@@ -74,6 +79,8 @@ pub struct Resolved {
     pub iface: InterfaceConfig,
     pub peers: Vec<PeerParams>,
     pub server_id: Option<String>,
+    /// The multihop entry.
+    pub entry_id: Option<String>,
     pub exit_id: Option<String>,
     /// The server's post-quantum public key (base64), if it runs PQ — kept so the rekey driver
     /// can re-encapsulate to it. Only populated for single-hop (rekey targets single-hop).
@@ -92,6 +99,17 @@ impl Resolved {
     }
 }
 
+/// The control plane gave values that a client cannot use for this server, so a new attempt with
+/// the same server also fails.
+#[derive(Debug)]
+struct BadServer(String);
+
+impl std::fmt::Display for BadServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the client cannot use the server {}", self.0)
+    }
+}
+
 /// Resolve a connection via the control plane (no privileges required).
 pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
     let account = req.account.replace(' ', "");
@@ -101,16 +119,16 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
 
     // The single-hop server's PQ public key (base64), captured so the rekey driver can
     // re-encapsulate. `None` for multihop (rekey targets single-hop in v1).
+    let mut entry_used = None;
     let (reg, psk, server_id, exit_id, pq_public_key) = if let Some(exit_id) = &req.exit {
+        let servers = cc.list_servers(&account).await.context("listing servers")?;
         let entry_id = match &req.entry {
             Some(e) => e.clone(),
-            None => pick_entry(&cc, &account, exit_id).await?,
+            None => pick_entry(&servers, exit_id, req).await?,
         };
+        entry_used = Some(entry_id.clone());
         info!(entry = %entry_id, exit = %exit_id, "multihop path");
-        let (pq_ct, psk) = match cc
-            .list_servers(&account)
-            .await
-            .context("listing servers")?
+        let (pq_ct, psk) = match servers
             .into_iter()
             .find(|s| &s.id == exit_id)
             .and_then(|s| s.pq_public_key)
@@ -138,21 +156,19 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
                 .into_iter()
                 .find(|s| &s.id == id)
                 .with_context(|| format!("no such server: {id}"))?,
-            None if req.exclude.is_empty() => cc
-                .best_server(&account, req.country.as_deref(), req.city.as_deref())
-                .await
-                .context("selecting best server")?,
-            // On reconnect we avoid the just-failed server(s): pick client-side from the list.
+            // The control plane does not know the delay to a server, so choose here.
             None => {
                 let servers = cc.list_servers(&account).await.context("listing servers")?;
-                reconnect::select_best(
+                let tied = reconnect::least_loaded(
                     &servers,
                     req.country.as_deref(),
                     req.city.as_deref(),
                     &req.exclude,
-                )
-                .cloned()
-                .context("no healthy server available (all excluded / down)")?
+                );
+                nearest_server(&tied, req.measure_delay)
+                    .await
+                    .cloned()
+                    .context("no healthy server available (all excluded / down)")?
             }
         };
         info!(server = %chosen.id, endpoint = %chosen.endpoint, "selected server");
@@ -176,14 +192,34 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
     };
     info!(assigned_ip = %reg.assigned_ip, endpoint = %reg.server.endpoint, "device registered");
 
-    let (iface, peer) = resolve_registration(device_key, &reg, req.mtu, psk)?;
+    let (mut iface, peer) = resolve_registration(device_key, &reg, req.mtu, psk).map_err(|e| {
+        // With multihop, only the entry can change.
+        let used = entry_used.clone().or_else(|| server_id.clone());
+        e.context(BadServer(used.unwrap_or_default()))
+    })?;
+    if req.keep_system_dns {
+        iface.dns = None;
+        iface.keep_system_dns = true;
+    }
     Ok(Resolved {
         iface,
         peers: vec![peer],
         server_id,
+        entry_id: entry_used,
         exit_id,
         pq_public_key,
     })
+}
+
+/// The nearest of servers with equal load. The first one, if there is no measurement.
+async fn nearest_server<'a>(tied: &[&'a ServerInfo], measure: bool) -> Option<&'a ServerInfo> {
+    if measure && tied.len() > 1 {
+        let endpoints: Vec<&str> = tied.iter().map(|s| s.endpoint.as_str()).collect();
+        if let Some(i) = latency::nearest(&endpoints, latency::CHOICE_TIMEOUT).await {
+            return Some(tied[i]);
+        }
+    }
+    tied.first().copied()
 }
 
 /// A mesh-join request (the private overlay of the account's own devices).
@@ -253,6 +289,7 @@ pub async fn resolve_mesh(req: &MeshRequest) -> Result<Resolved> {
         listen_port: Some(req.endpoint.port()),
         mtu: req.mtu,
         dns: None,
+        keep_system_dns: false,
         obfuscation_key: None,
         pq_private_seed: None,
         decoy_backend: None,
@@ -266,25 +303,34 @@ pub async fn resolve_mesh(req: &MeshRequest) -> Result<Resolved> {
         iface,
         peers,
         server_id: None,
+        entry_id: None,
         exit_id: None,
         pq_public_key: None, // mesh has no exit server to rekey against
     })
 }
 
-/// Auto-pick an entry server for multihop: the least-loaded server that isn't the exit.
-pub async fn pick_entry(cc: &ControlClient, account: &str, exit_id: &str) -> Result<String> {
-    if let Ok(b) = cc.best_server(account, None, None).await {
-        if b.id != exit_id {
-            return Ok(b.id);
-        }
+/// Select an entry for multihop: a healthy server with the lowest load that is not the exit. The
+/// location of the request applies to the entry. A server that failed recently is used only if
+/// there is no other one.
+async fn pick_entry(servers: &[ServerInfo], exit_id: &str, req: &ConnectRequest) -> Result<String> {
+    let find = |exclude: &[String]| {
+        let mut exclude = exclude.to_vec();
+        exclude.push(exit_id.to_string());
+        reconnect::least_loaded(
+            servers,
+            req.country.as_deref(),
+            req.city.as_deref(),
+            &exclude,
+        )
+    };
+    let mut tied = find(&req.exclude);
+    if tied.is_empty() {
+        tied = find(&[]);
     }
-    cc.list_servers(account)
+    nearest_server(&tied, req.measure_delay)
         .await
-        .context("listing servers for entry selection")?
-        .into_iter()
-        .find(|s| s.id != exit_id)
-        .map(|s| s.id)
-        .context("no server available to act as a multihop entry")
+        .map(|s| s.id.clone())
+        .context("no healthy server is available as the multihop entry")
 }
 
 /// Turn a control-plane registration into a local interface config + server peer.
@@ -304,6 +350,27 @@ pub fn resolve_registration(
         .parse()
         .with_context(|| format!("bad server endpoint: {}", reg.server.endpoint))?;
 
+    // The registration is always for a full tunnel, so there must be a resolver inside it. Without
+    // one from the operator, use the server itself: if it has no resolver, DNS fails and does not
+    // leak.
+    let given: Option<IpAddr> = match &reg.dns {
+        Some(dns) => Some(dns.parse().with_context(|| format!("bad dns: {dns}"))?),
+        None => None,
+    };
+    let dns = match given {
+        // The route to the endpoint goes around the tunnel, and so would the queries.
+        Some(dns) if dns != endpoint.ip() => dns,
+        _ => {
+            let ip = &reg.server.tunnel_ip;
+            warn!(
+                dns = %ip,
+                "the server gives no DNS address in the tunnel; using its tunnel address. If names \
+                 do not resolve, the server has no resolver there"
+            );
+            ip.parse().with_context(|| format!("bad tunnel_ip: {ip}"))?
+        }
+    };
+
     let obfuscation_key = match &reg.obfuscation_key {
         Some(k) => Some(
             k.parse()
@@ -311,14 +378,12 @@ pub fn resolve_registration(
         ),
         None => None,
     };
-    // The server tells us which transport it expects; an unknown/absent value falls back to
-    // the config back-compat rule (obfs if a key is present, else plain) via `transport_kind`.
+    // The server tells us which transport it expects. Without one, the back-compat rule of
+    // `transport_kind` applies (obfs if there is a key, else plain).
     let transport = match reg.transport.as_deref() {
-        Some("plain") => TransportKind::Plain,
-        Some("obfs") => TransportKind::Obfs,
-        Some("quic") => TransportKind::Quic,
-        Some("mimic") => TransportKind::Mimic,
-        _ => TransportKind::default(),
+        Some(name) => TransportKind::from_label(name)
+            .with_context(|| format!("the server has an unknown transport: {name}"))?,
+        None => TransportKind::default(),
     };
     let iface = InterfaceConfig {
         private_key: device_key,
@@ -326,7 +391,8 @@ pub fn resolve_registration(
         address6: None,
         listen_port: None,
         mtu,
-        dns: reg.dns.as_ref().and_then(|s| s.parse().ok()),
+        dns: Some(dns),
+        keep_system_dns: false,
         obfuscation_key,
         pq_private_seed: None,
         decoy_backend: None,
@@ -439,6 +505,8 @@ where
         .await
         .context("bringing up tun interface")?;
     info!(iface = IFNAME, addr = %iface.address, mtu = iface.mtu(), "interface up");
+    // Only one process can have the interface, so all that is left is from a crashed client.
+    host::recover(&nl).await?;
 
     let mut state = HostState::default();
     let result = configure_and_run(
@@ -492,7 +560,27 @@ where
         );
     }
 
+    if plan.is_full_tunnel() && iface.dns.is_none() && !iface.keep_system_dns {
+        anyhow::bail!(
+            "a full tunnel needs a DNS server: the system resolver is usually on the local \
+             network, so the queries would go around the tunnel. Set `dns`, or permit this with \
+             `keep_system_dns` (`--keep-system-dns`)"
+        );
+    }
+
     let mut full_tunnel_endpoint: Option<SocketAddr> = None;
+    // The server needs a route around the tunnel, and the queries would use it too.
+    if let Some(dns) = iface.dns.filter(|_| plan.is_full_tunnel()) {
+        if peers
+            .iter()
+            .any(|p| p.endpoint.is_some_and(|e| e.ip() == dns))
+        {
+            anyhow::bail!(
+                "the DNS server {dns} is also the VPN server, so the queries would go around the \
+                 tunnel. Set `dns` to the tunnel address of the server"
+            );
+        }
+    }
 
     // Full-tunnel: pin the server endpoint via the current default gateway BEFORE swinging
     // the default, or the encrypted UDP would recurse into the tunnel. The gateway is
@@ -504,9 +592,16 @@ where
             .context("full-tunnel peer must have an endpoint")?;
         let (gw, dev_idx) = default_gw_for(nl, endpoint.ip()).await?;
         state.endpoint_pin = Some((endpoint.ip(), gw, dev_idx));
-        nl.add_host_route_via(endpoint.ip(), gw, dev_idx)
-            .await
-            .context("pinning server endpoint route")?;
+        match nl.add_host_route_via(endpoint.ip(), gw, dev_idx).await {
+            Ok(()) => {}
+            // Our own old routes are gone, so this one is from the user. It is as specific as
+            // ours, so it also keeps the server out of the tunnel. Do not remove it later.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                state.endpoint_pin = None;
+                info!(server = %endpoint.ip(), "the host already has a route to the server");
+            }
+            Err(e) => return Err(e).context("pinning server endpoint route"),
+        }
         // Block IPv6 before IPv4 moves, so that an application never sees a tunnel on IPv4 and
         // the original route on IPv6.
         if plan.block_v6 {
@@ -561,6 +656,15 @@ where
     }
 
     if let Some(d) = iface.dns {
+        // If the local network has the same addresses, its route is more specific than the
+        // tunnel's, and the queries would stay there. A host route is more specific than both.
+        if plan.is_full_tunnel() {
+            let host = IpNet::from(d);
+            nl.add_route_dev(host, tun_idx)
+                .await
+                .with_context(|| format!("routing the DNS server {d} into the tunnel"))?;
+            state.tunnel_routes.push(host);
+        }
         state.dns = Some(dns::set_dns(IFNAME, &[d]).context("setting tunnel DNS")?);
         info!(dns = %d, backend = ?dns::detect_backend(), "tunnel DNS installed");
     }
@@ -721,19 +825,11 @@ fn build_rekey_context(req: &ConnectRequest, resolved: &Resolved) -> Option<Reke
     })
 }
 
-/// After pushing the new ciphertext, wait this long before swapping the local PSK. This lets the
-/// **server apply the new PSK first** (it does so on its next control-plane poll), so when we
-/// swap and our fresh handshake initiation goes out, the server already has the matching PSK and
-/// answers immediately — instead of failing and waiting ~5s for boringtun's next retry (a long
-/// data-plane blip). Our *current* session keeps carrying traffic during this grace. It should
-/// comfortably exceed the server's poll interval; `rekey_interval` in turn should exceed this.
-const REKEY_SERVER_GRACE: Duration = Duration::from_secs(3);
-
 /// Rotate the PQ PSK every `interval`: re-encapsulate to the server's PQ key, push the fresh
-/// ciphertext to the control plane, wait a grace so the server applies it first, then swap the
-/// local peer's PSK in place — no reconnect, the TUN stays up. Runs for the tunnel's lifetime
-/// (cancelled when the tunnel ends). A failed rotation is logged and retried next interval; the
-/// current PSK keeps working meanwhile.
+/// ciphertext to the control plane, and rotate the local peer. The server rotates on its next
+/// poll; until then the old session carries the traffic (see [`EngineHandle::rotate_psk`]). Runs
+/// for the tunnel's lifetime (cancelled when the tunnel ends). A failed rotation is logged and
+/// retried at the next interval.
 async fn rekey_loop(
     ctx: RekeyContext,
     handle_rx: tokio::sync::watch::Receiver<Option<EngineHandle<TunDevice>>>,
@@ -769,13 +865,56 @@ async fn rekey_loop(
             warn!(error = %e, "rekey: re-registration failed; keeping the current PSK");
             continue;
         }
-        // Let the server pick up the new ciphertext and rotate first (see the grace note); the
-        // current session keeps working until we swap.
-        tokio::time::sleep(REKEY_SERVER_GRACE).await;
         let mut peer = ctx.peer.clone();
         peer.preshared_key = Some(psk);
-        handle.replace_peer(peer);
+        handle.rotate_psk(peer);
         info!("rekey: rotated the post-quantum PSK");
+    }
+}
+
+/// How often a connected client tells the control plane that it still uses its device. The control
+/// plane removes a device after 30 days with no use.
+pub const RENEW_INTERVAL: Duration = Duration::from_secs(12 * 3600);
+
+/// Renew the registration of a VPN or mesh device for as long as the caller polls this future.
+/// If the device is gone, the server drops the peer and the supervisor registers it again.
+pub async fn keep_registered(
+    control_plane: &str,
+    addrs: &[SocketAddr],
+    account: &str,
+    device: PublicKey,
+    interval: Duration,
+) {
+    let account = account.replace(' ', "");
+    let cc = match ControlClient::pinned(control_plane, addrs) {
+        Ok(cc) => cc,
+        Err(e) => {
+            warn!(error = %e, "no control-plane client; the registration will not renew");
+            return std::future::pending().await;
+        }
+    };
+    let mut tick = tokio::time::interval(interval);
+    tick.tick().await; // the registration is new, so skip the immediate tick
+    loop {
+        tick.tick().await;
+        if let Err(e) = cc.renew_device(&account, device).await {
+            warn!(error = %format!("{e:#}"), "could not renew the device registration");
+        }
+    }
+}
+
+/// Remove the device of the identity that the user left, so that it does not hold an address and
+/// one of the devices of the account. If this fails, the control plane removes it later as idle.
+async fn remove_device(req: &ConnectRequest, device: PublicKey) {
+    let remove = async {
+        let cc = ControlClient::pinned(&req.control_plane, &req.control_plane_addrs)?;
+        cc.remove_devices(&req.account.replace(' ', ""), Some(device))
+            .await
+    };
+    match tokio::time::timeout(Duration::from_secs(5), remove).await {
+        Ok(Ok(_)) => info!("removed the device of the old identity"),
+        Ok(Err(e)) => warn!(error = %format!("{e:#}"), "could not remove the old device"),
+        Err(_) => warn!("could not remove the old device: no answer in time"),
     }
 }
 
@@ -835,6 +974,7 @@ where
     Ready: Fn(EngineHandle<TunDevice>) + Clone,
     Event: Fn(ConnEvent),
 {
+    req.measure_delay &= !kill_switch;
     let mut attempt: u32 = 0;
     // Servers that recently failed, with when — avoided until the cooldown lapses.
     let mut failed: Vec<(String, std::time::Instant)> = Vec::new();
@@ -842,6 +982,8 @@ where
     // from the next selection so a "new identity" always lands on a different server).
     let mut id_gen = *new_identity.borrow();
     let mut identity_exclude: Option<String> = None;
+
+    host.recover().await;
 
     // The kill switch blocks DNS outside the tunnel, so find the control plane first and use
     // the same addresses for the whole session.
@@ -857,7 +999,9 @@ where
                 let wait = reconnect::backoff(attempt, &policy);
                 warn!(
                     error = %format!("{e:#}"), ?wait,
-                    "cannot find the control plane, so the kill switch is not active yet; retrying"
+                    "cannot find the control plane, so this session has no kill switch yet; retrying. \
+                     The kill switch of a crashed client also blocks DNS: `oxide-client unblock` \
+                     removes it"
                 );
                 if sleep_or_stop(wait, &mut stop).await {
                     return Ok(());
@@ -905,7 +1049,10 @@ where
             Err(e) => {
                 attempt = attempt.saturating_add(1);
                 let wait = reconnect::backoff(attempt, &policy);
-                warn!(error = %e, ?wait, "could not resolve a server; retrying");
+                warn!(error = %format!("{e:#}"), ?wait, "could not resolve a server; retrying");
+                if let Some(BadServer(id)) = e.downcast_ref() {
+                    failed.push((id.clone(), std::time::Instant::now()));
+                }
                 if sleep_or_stop(wait, &mut stop).await {
                     break;
                 }
@@ -962,16 +1109,23 @@ where
             teardown,
             on_ready_attempt,
         );
-        let result = match (rekey_ctx, req.rekey_interval) {
-            (Some(ctx), Some(interval)) => {
-                tokio::select! {
-                    r = tunnel => r,
-                    _ = rekey_loop(ctx, handle_rx, interval) => {
-                        unreachable!("rekey loop runs until the tunnel future cancels it")
-                    }
-                }
+        let rekey = async {
+            match (rekey_ctx, req.rekey_interval) {
+                (Some(ctx), Some(interval)) => rekey_loop(ctx, handle_rx, interval).await,
+                _ => std::future::pending().await,
             }
-            _ => tunnel.await,
+        };
+        let device = keys::public_from_secret(&resolved.iface.private_key);
+        let result = tokio::select! {
+            r = tunnel => r,
+            () = rekey => unreachable!("the rekey loop does not end"),
+            () = keep_registered(
+                &req.control_plane,
+                &req.control_plane_addrs,
+                &req.account,
+                device,
+                RENEW_INTERVAL,
+            ) => unreachable!("the renewal loop does not end"),
         };
         let outcome = match result {
             Ok(outcome) => outcome,
@@ -1004,6 +1158,7 @@ where
                     break;
                 }
                 id_gen = gen;
+                let old_device = keys::public_from_secret(&resolved.iface.private_key);
                 // Do not connect with the old key: the user asked for a new identity.
                 let left = (!server.is_empty()).then_some(server.as_str());
                 let excl = loop {
@@ -1019,14 +1174,20 @@ where
                         }
                     }
                 };
+                tokio::select! {
+                    _ = reconnect::stopped(stop.clone()) => {}
+                    () = remove_device(&req, old_device) => {}
+                }
                 identity_exclude = excl.into_iter().next();
                 attempt = 0;
                 on_event(ConnEvent::NewIdentity);
             }
             TunnelOutcome::LinkDead { was_up } => {
-                if !server.is_empty() {
-                    failed.push((server.clone(), std::time::Instant::now()));
-                }
+                // With multihop, either server can be the cause. The exit is fixed, so a new
+                // entry is the only change that can help.
+                let now = std::time::Instant::now();
+                let used = [Some(server.clone()), resolved.entry_id.clone()];
+                failed.extend(used.into_iter().flatten().map(|id| (id, now)));
                 // A session that was established and dropped retries promptly; one that never
                 // connected backs off progressively (the endpoint may be blocked/down).
                 attempt = if was_up { 1 } else { attempt.saturating_add(1) };
@@ -1055,7 +1216,7 @@ async fn sleep_or_stop(wait: Duration, stop: &mut tokio::sync::watch::Receiver<b
 /// Load the device private key from `path`, or generate and persist one (0600).
 pub fn load_or_create_key(path: &Path) -> Result<SecretKey> {
     if path.exists() {
-        let text = std::fs::read_to_string(path)
+        let text = secret_file::read_to_string(path)
             .with_context(|| format!("reading key file {}", path.display()))?;
         return text.trim().parse().context("parsing device key");
     }
@@ -1079,8 +1240,8 @@ pub fn rotate_device_key(path: &Path) -> Result<SecretKey> {
 /// Perform a "new identity": rotate the device key (see [`rotate_device_key`]) and return the
 /// new key together with the exclude set that forces the *next* server selection onto a
 /// different exit than `current_server`. Only the just-left server is excluded, so repeated
-/// switches can't exhaust the pool. A fresh key means the new device registers as unrelated
-/// to the old one — Tor-style "new circuit" unlinkability.
+/// switches can't exhaust the pool. An observer of the tunnels cannot link the new key to the old
+/// key. The control plane can: the two devices are in the same account.
 pub fn rotate_identity(
     key_file: &Path,
     current_server: Option<&str>,
@@ -1129,6 +1290,31 @@ mod tests {
             .allowed_ips
             .iter()
             .any(|n| matches!(n, IpNet::V4(v) if v.prefix_len() == 0)));
+    }
+
+    #[test]
+    fn a_registration_always_gives_a_resolver_inside_the_tunnel() {
+        let resolve = |dns: Option<&str>| {
+            let reg = RegisterDeviceResponse {
+                assigned_ip: "10.8.0.5/24".into(),
+                server: ServerConnection {
+                    public_key: keys::public_from_secret(&keys::generate_secret()),
+                    endpoint: "203.0.113.7:51820".into(),
+                    tunnel_ip: "10.8.0.1".into(),
+                },
+                dns: dns.map(str::to_string),
+                obfuscation_key: None,
+                transport: None,
+                daita: false,
+            };
+            resolve_registration(keys::generate_secret(), &reg, None, None)
+                .map(|(iface, _)| iface.dns.unwrap().to_string())
+        };
+        assert_eq!(resolve(Some("10.8.0.53")).unwrap(), "10.8.0.53");
+        assert_eq!(resolve(None).unwrap(), "10.8.0.1");
+        // The endpoint is outside the tunnel.
+        assert_eq!(resolve(Some("203.0.113.7")).unwrap(), "10.8.0.1");
+        assert!(resolve(Some("resolver.example")).is_err());
     }
 
     #[test]
@@ -1181,7 +1367,9 @@ mod tests {
             city: None,
             key_file: "device.key".into(),
             mtu: None,
+            keep_system_dns: false,
             exclude: Vec::new(),
+            measure_delay: true,
             rekey_interval: Some(Duration::from_secs(60)),
         };
         let pq_b64 = B64.encode([7u8; 32]);
@@ -1192,6 +1380,7 @@ mod tests {
                 iface,
                 peers: vec![peer],
                 server_id: server_id.map(str::to_string),
+                entry_id: None,
                 exit_id: None,
                 pq_public_key: pq,
             }

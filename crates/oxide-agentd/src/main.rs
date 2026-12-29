@@ -6,6 +6,8 @@
 //!
 //! Protocol: newline-delimited JSON, one request → one response (see `common::agent`).
 
+mod access;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -14,13 +16,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use oxide_client_core::{
-    release_kill_switch, run_supervised, ConnEvent, ConnectRequest, ReconnectPolicy,
+    recover_from_crash, release_kill_switch, run_supervised, ConnEvent, ConnectRequest,
+    ReconnectPolicy,
 };
 use oxide_common::agent::{AgentRequest, AgentResponse, ConnPhase, TunnelStatus, DEFAULT_SOCKET};
 use oxide_control_client::ControlClient;
@@ -33,9 +36,17 @@ struct Cli {
     /// Unix socket to listen on.
     #[arg(long, default_value = DEFAULT_SOCKET)]
     socket: PathBuf,
+    /// Group whose members can use the socket. Default: the group `oxide`, if it exists. Without
+    /// a group, only root can use it. A member can send all traffic of this host to a server of
+    /// their choice.
+    #[arg(long)]
+    socket_group: Option<String>,
     /// Where the device key is cached.
     #[arg(long, default_value = "/etc/oxide/device.key")]
     key_file: PathBuf,
+    /// Do not change the DNS configuration. The DNS queries can then go around the tunnel.
+    #[arg(long)]
+    keep_system_dns: bool,
 }
 
 /// Metadata about the current connection, known at connect time.
@@ -85,16 +96,12 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
 
-    if let Some(dir) = cli.socket.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::remove_file(&cli.socket); // clear a stale socket
-    let listener = UnixListener::bind(&cli.socket)
-        .with_context(|| format!("binding {}", cli.socket.display()))?;
+    let group = access::socket_group(cli.socket_group.as_deref())?;
+    let listener = access::bind(&cli.socket, group)?;
     info!(socket = %cli.socket.display(), "agent listening");
 
     let state: State = Arc::new(Mutex::new(Agent::default()));
-    let key_file = Arc::new(cli.key_file);
+    let cli = Arc::new(cli);
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -105,17 +112,28 @@ async fn main() -> Result<()> {
             // remove the kill switch.
             _ = &mut shutdown => return disconnect(&state).await,
         };
+        match access::permitted(&stream, group) {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(peer = ?stream.peer_cred(), "refused a user that is not in the socket group");
+                continue;
+            }
+            Err(e) => {
+                warn!(error = %e, "refused a connection with no credentials");
+                continue;
+            }
+        }
         let state = state.clone();
-        let key_file = key_file.clone();
+        let cli = cli.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, state, key_file).await {
+            if let Err(e) = handle_conn(stream, state, cli).await {
                 warn!(error = %e, "connection ended");
             }
         });
     }
 }
 
-async fn handle_conn(stream: UnixStream, state: State, key_file: Arc<PathBuf>) -> Result<()> {
+async fn handle_conn(stream: UnixStream, state: State, cli: Arc<Cli>) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
@@ -123,7 +141,7 @@ async fn handle_conn(stream: UnixStream, state: State, key_file: Arc<PathBuf>) -
             continue;
         }
         let resp = match serde_json::from_str::<AgentRequest>(&line) {
-            Ok(req) => dispatch(req, &state, &key_file).await,
+            Ok(req) => dispatch(req, &state, &cli).await,
             Err(e) => AgentResponse::Error {
                 message: format!("bad request: {e}"),
             },
@@ -133,7 +151,7 @@ async fn handle_conn(stream: UnixStream, state: State, key_file: Arc<PathBuf>) -
     Ok(())
 }
 
-async fn dispatch(req: AgentRequest, state: &State, key_file: &Arc<PathBuf>) -> AgentResponse {
+async fn dispatch(req: AgentRequest, state: &State, cli: &Cli) -> AgentResponse {
     match req {
         AgentRequest::Status => AgentResponse::Status(status(state).await),
         AgentRequest::Disconnect => match disconnect(state).await {
@@ -165,9 +183,11 @@ async fn dispatch(req: AgentRequest, state: &State, key_file: &Arc<PathBuf>) -> 
                 entry: None,
                 country,
                 city: None,
-                key_file: (**key_file).clone(),
+                key_file: cli.key_file.clone(),
                 mtu: None,
+                keep_system_dns: cli.keep_system_dns,
                 exclude: Vec::new(),
+                measure_delay: true,
                 rekey_interval: None,
             };
             match connect(state, req, kill_switch).await {
@@ -252,6 +272,7 @@ async fn connect(state: &State, mut req: ConnectRequest, kill_switch: bool) -> R
         req.control_plane_addrs = match known {
             Some(addrs) => addrs,
             None => {
+                recover_from_crash().await;
                 tokio::time::timeout(RESOLVE_TIMEOUT, ControlClient::resolve(&req.control_plane))
                     .await
                     .context("DNS did not answer")
@@ -386,7 +407,9 @@ mod tests {
             city: None,
             key_file: PathBuf::new(),
             mtu: None,
+            keep_system_dns: false,
             exclude: Vec::new(),
+            measure_delay: true,
             rekey_interval: None,
         };
         let addrs = ["198.51.100.1:443".parse().unwrap()];

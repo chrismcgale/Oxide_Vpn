@@ -115,12 +115,11 @@ sleep 1
 echo "== account + connect with a short rekey interval =="
 ACCT=$(ip netns exec "$CLI" "$CLIENT" account --control-plane "$CPURL" | tr -dc '0-9')
 echo "  account: ${ACCT:0:4}…"
-# rekey every 8s: comfortably above the server's 2s poll + the client's 3s server-first grace,
-# so each rotation settles (a ~1s blip) long before the next. (Production would rotate far less
-# often; 8s just exercises several rotations quickly.)
+# Rekey every 8 s, so that the test has more than one rotation. The server polls each 2 s, so the
+# two ends rotate at different times.
 ip netns exec "$CLI" env RUST_LOG=info "$CLIENT" connect \
     --control-plane "$CPURL" --account "$ACCT" --server srv-pq --key-file "$KEYFILE" \
-    --rekey-secs 8 >"$DIR/cli.log" 2>&1 &
+    --rekey-secs 8 --keep-system-dns >"$DIR/cli.log" 2>&1 &
 CLI_PID=$!
 
 echo "== wait for the handshake =="
@@ -134,11 +133,11 @@ else
 fi
 
 echo "== let a couple rotations happen (rekey every 8s), pinging throughout =="
-# A continuous ping spanning ~2 rotations. Each rotation blips ~1s (the server-first grace keeps
-# it short), so we require MOST to succeed, not all.
+# A continuous ping over approximately 2 rotations. The old session carries the traffic until the
+# new one is confirmed, so a rotation loses nothing. One lost ping is permitted for a slow host.
 GOT=$(ip netns exec "$CLI" ping -c 18 -i 1 -W 2 10.8.0.1 2>/dev/null | grep -oE '[0-9]+ received' | grep -oE '^[0-9]+' || echo 0)
 echo "  pings received across rotations: ${GOT}/18"
-if [ "${GOT:-0}" -ge 13 ]; then
+if [ "${GOT:-0}" -ge 17 ]; then
     echo "  traffic survives PSK rotation: PASS ✓"
 else
     echo "  traffic survives PSK rotation: FAIL ✗  (too many drops)"; RC=1

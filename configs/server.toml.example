@@ -46,6 +46,11 @@ mtu = 1420
 # Egress interface to masquerade through. Omit `egress` to auto-detect the
 # interface that owns the default route.
 egress = "eth0"
+# By default a client can use the internet and the DNS service of this server (port 53), but not
+# private networks, other services of this server, or other clients. To permit more:
+# allow = ["192.168.1.0/24"]   # private networks, or addresses of this server
+# client_to_client = true
+# If the DNS server for the clients is not on this host and has a private address, put it in `allow`.
 
 # --- Option A (M1): static peers ---
 # One [[peer]] per client. No `endpoint` here: the server learns each client's

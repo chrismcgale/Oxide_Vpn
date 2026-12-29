@@ -2,9 +2,9 @@
 //! against a live Postgres instead of SQLite — this is what proves the dialect layer
 //! (placeholders, BIGINT types, BIGSERIAL, schema DDL) actually works on Postgres.
 //!
-//! Gated on `OXIDE_TEST_PG_URL` so CI without Postgres skips it cleanly. Run locally with:
+//! It needs a server, so it is `ignored` by default. CI runs it. Run it locally with:
 //!   OXIDE_TEST_PG_URL='postgres:///oxide_cp?host=/run/postgresql' \
-//!     cargo test -p oxide-control-plane --test postgres -- --nocapture
+//!     cargo test -p oxide-control-plane --test postgres -- --ignored
 //!
 //! Uses a unique server id per run, so it's safe to re-run against a shared dev database.
 
@@ -13,14 +13,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use oxide_common::account::is_valid_account_number;
 use oxide_common::keys::{generate_secret, public_from_secret};
 use oxide_control_client::ControlClient;
-use oxide_control_plane::{add_server, app, db, render_metrics, AppState, NewServer};
+use oxide_control_plane::{
+    add_server, app, check_servers, db, purge_idle_devices, render_metrics, AppState, Limits,
+    NewServer, DEVICE_IDLE_SECS,
+};
 
 #[tokio::test]
+#[ignore = "needs a Postgres server in OXIDE_TEST_PG_URL"]
 async fn full_flow_on_postgres() {
-    let Ok(url) = std::env::var("OXIDE_TEST_PG_URL") else {
-        eprintln!("skipping: set OXIDE_TEST_PG_URL to run the Postgres backend test");
-        return;
-    };
+    let url = std::env::var("OXIDE_TEST_PG_URL").expect("set OXIDE_TEST_PG_URL");
 
     static N: AtomicU32 = AtomicU32::new(0);
     let uniq = format!(
@@ -45,7 +46,7 @@ async fn full_flow_on_postgres() {
             city: Some("Chicago"),
             capacity: 50,
             dns: Some("10.9.0.1"),
-            obfuscation_key: Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="),
+            obfuscation_key: Some("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="),
             pq_public_key: None,
             transport: None,
             daita: false,
@@ -53,6 +54,8 @@ async fn full_flow_on_postgres() {
     )
     .await
     .expect("add_server on postgres");
+    let warnings = check_servers(&pool).await.unwrap();
+    assert!(warnings.iter().all(|(id, _)| id != &server_id));
 
     let state = AppState::new(pool.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -85,7 +88,7 @@ async fn full_flow_on_postgres() {
     assert_eq!(reg.server.tunnel_ip, "10.9.0.1");
     assert_eq!(
         reg.obfuscation_key.as_deref(),
-        Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
+        Some("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=")
     );
 
     // Idempotent re-registration returns the same IP (device-exists SELECT path).
@@ -175,4 +178,38 @@ async fn full_flow_on_postgres() {
         .expect("move to a second server");
     assert!(moved.assigned_ip.starts_with("10.20.0."));
     assert!(ips.insert(moved.assigned_ip), "the move reused an address");
+
+    // The limit of devices, the renewal, the removal of idle devices, and the removal by the user.
+    let (idle, renewed) = (dev, public_from_secret(&generate_secret()));
+    cc.register_device(&account, renewed, &server_id, None)
+        .await
+        .unwrap();
+    let mut refused = None;
+    for _ in 0..Limits::default().devices {
+        let key = public_from_secret(&generate_secret());
+        let result = cc.register_device(&account, key, &server_id, None).await;
+        if let Err(e) = result {
+            refused = Some(e.to_string());
+            break;
+        }
+    }
+    assert!(refused.expect("no limit of devices").contains("409"));
+    let old = db::now_unix() - DEVICE_IDLE_SECS - 2 * 24 * 3600;
+    for device in [idle, renewed] {
+        pool.execute(
+            "UPDATE devices SET last_seen = ? WHERE public_key = ?",
+            &[old.into(), device.to_base64().into()],
+        )
+        .await
+        .unwrap();
+    }
+    cc.renew_device(&account, renewed).await.unwrap();
+    assert!(purge_idle_devices(&pool, db::now_unix()).await.unwrap() >= 1);
+    assert!(cc.renew_device(&account, idle).await.is_err());
+    cc.mesh_register(&account, renewed, "192.0.2.1:51820")
+        .await
+        .unwrap();
+    let removed = cc.remove_devices(&account, Some(renewed)).await.unwrap();
+    assert_eq!(removed, 2, "the VPN device and the mesh device");
+    assert!(cc.remove_devices(&account, None).await.unwrap() > 0);
 }

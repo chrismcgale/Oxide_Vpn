@@ -1,4 +1,5 @@
 [package]
+license = "AGPL-3.0-or-later"
 name = "oxide-control-plane"
 version = "0.1.0"
 edition = "2021"
@@ -26,6 +27,8 @@ anyhow = { workspace = true }
 ipnet = { workspace = true }
 rand_core = { workspace = true }
 base64 = "0.22"
+subtle = "2.6"
 
 [dev-dependencies]
 oxide-control-client = { path = "../control-client" }
+reqwest.workspace = true

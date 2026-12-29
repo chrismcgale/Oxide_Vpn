@@ -53,6 +53,7 @@ address = "10.8.0.1/24"
 listen_port = 51820
 [nat]
 egress = "veth-sn"
+allow = ["10.60.0.0/24"] # the "internet" of this test has a private address
 [[peer]]
 public_key = "$CPUB"
 allowed_ips = ["10.8.0.2/32"]

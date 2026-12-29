@@ -11,7 +11,8 @@ address = "10.8.0.2/24"
 # Optional; defaults to 1420.
 mtu = 1420
 # DNS leak protection: while connected, the system resolver is pointed here (and
-# restored on disconnect). Omit to leave DNS untouched.
+# restored on disconnect).
+# A full tunnel needs a DNS server inside the tunnel (or `keep_system_dns = true`).
 dns = "10.8.0.1"
 
 # Stealth mode (censorship resistance): must match the server's obfuscation_key.

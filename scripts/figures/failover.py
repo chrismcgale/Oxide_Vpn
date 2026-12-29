@@ -30,7 +30,7 @@ with Lab({"a": ("a", flags, 0), "b": ("b", flags, 0)}) as lab:
     lab.wait_log("recv", "ready", 5)
     ks = ["--kill-switch"] if mode == "on" else []
     lab.spawn("cli", "cli", BIN / "oxide-client", "connect", "--control-plane", lab.url,
-              "--account", account, "--key-file", lab.dir / "device.key", *ks)
+              "--account", account, "--key-file", lab.dir / "device.key", "--keep-system-dns", *ks)
     lab.wait_log("cli", "default route swung into tunnel", 30)
     time.sleep(2)
 

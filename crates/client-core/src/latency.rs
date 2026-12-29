@@ -34,6 +34,25 @@ pub async fn tcp_ping(endpoint: &str, timeout: Duration) -> Option<Duration> {
     }
 }
 
+/// How long a choice between equal servers may wait for an answer.
+pub const CHOICE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The index of the endpoint that answers first, so the one with the shortest delay. `None` if
+/// no endpoint answers in time, for example because a firewall drops TCP.
+pub async fn nearest(endpoints: &[&str], timeout: Duration) -> Option<usize> {
+    let mut probes = tokio::task::JoinSet::new();
+    for (i, endpoint) in endpoints.iter().enumerate() {
+        let endpoint = endpoint.to_string();
+        probes.spawn(async move { tcp_ping(&endpoint, timeout).await.map(|_| i) });
+    }
+    while let Some(done) = probes.join_next().await {
+        if let Ok(Some(i)) = done {
+            return Some(i); // the drop of `probes` stops the others
+        }
+    }
+    None
+}
+
 /// Format a latency measurement for a compact status column.
 pub fn format_latency(rtt: Option<Duration>) -> String {
     match rtt {
@@ -65,6 +84,18 @@ mod tests {
         };
         let rtt = tcp_ping(&addr.to_string(), DEFAULT_TIMEOUT).await;
         assert!(rtt.is_some(), "a refused loopback port is still reachable");
+    }
+
+    #[tokio::test]
+    async fn nearest_ignores_endpoints_that_do_not_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = listener.local_addr().unwrap().to_string();
+        // No port, so the connect fails before any packet leaves the host.
+        let silent = "not an endpoint";
+        let found = nearest(&[silent, &near], DEFAULT_TIMEOUT).await;
+        assert_eq!(found, Some(1));
+        assert_eq!(nearest(&[silent], DEFAULT_TIMEOUT).await, None);
+        assert_eq!(nearest(&[], DEFAULT_TIMEOUT).await, None);
     }
 
     #[test]

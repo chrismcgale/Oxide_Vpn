@@ -7,7 +7,7 @@
 //! Requires `CAP_NET_ADMIN` (run as root in M1): it creates a TUN device, edits
 //! routes/sysctls, and installs an nftables masquerade table.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use ipnet::IpNet;
 use oxide_relay::Relay;
 use tracing::{info, warn};
 
-use oxide_common::api::{HeartbeatRequest, PeerEntry};
+use oxide_common::api::{HeartbeatRequest, PeerEntry, RelayEntry};
 use oxide_common::{keys, Config, ControlPlaneConfig, InterfaceConfig, SecretKey, TransportKind};
 use oxide_control_client::ControlClient;
 use oxide_net_linux::{bring_up_interface, nat, netlink, shutdown_signal, sysctl, Netlink};
@@ -73,7 +73,7 @@ enum Cmd {
         /// Server id to register (e.g. `us-nyc-1`).
         #[arg(long)]
         id: String,
-        /// This server's public UDP endpoint clients dial, `host:port`.
+        /// This server's public endpoint that clients dial, `IP:port` (IPv6: `[address]:port`).
         #[arg(long)]
         endpoint: String,
         /// Tunnel subnet.
@@ -349,6 +349,10 @@ async fn provision(a: ProvisionArgs) -> Result<()> {
         println!("  post-quantum: on");
     }
     println!(
+        "  DNS: the clients use {dns}. Run a DNS resolver on that address (Oxide has none), or \
+         they cannot resolve names."
+    );
+    println!(
         "Start it (needs root):  sudo oxide-serverd up --config {}",
         a.out.display()
     );
@@ -362,6 +366,10 @@ async fn run(config_path: PathBuf) -> Result<()> {
         .interface
         .listen_port
         .context("server config must set interface.listen_port")?;
+    let pq_seed = decode_pq_seed(&cfg.interface)?;
+    if let Err(e) = sysctl::raise_file_limit() {
+        warn!(error = %e, "could not raise the limit of open files");
+    }
 
     // Interface: TUN + address + MTU + up (over netlink).
     let nl = Netlink::connect().context("opening netlink")?;
@@ -381,7 +389,12 @@ async fn run(config_path: PathBuf) -> Result<()> {
         };
         sysctl::enable_ip_forward().context("enabling ip_forward")?;
         sysctl::relax_rp_filter(&egress).context("relaxing rp_filter")?;
-        nat::enable_masquerade(IFNAME, &egress).context("installing nftables masquerade")?;
+        let access = nat::ClientAccess {
+            allow: natcfg.allow.clone(),
+            client_to_client: natcfg.client_to_client,
+        };
+        nat::enable_masquerade(IFNAME, &egress, &access)
+            .context("installing the nftables rules")?;
         info!(egress = %egress, "NAT masquerade enabled (full-tunnel egress)");
         nat_egress = Some(egress);
     }
@@ -417,13 +430,6 @@ async fn run(config_path: PathBuf) -> Result<()> {
         engine
     };
 
-    // Decode the post-quantum private seed (if any) so we can decapsulate each device's
-    // ciphertext into its PSK during reconcile.
-    let pq_seed: Option<Vec<u8>> = cfg
-        .interface
-        .pq_private_seed
-        .as_ref()
-        .and_then(|s| B64.decode(s).ok());
     if pq_seed.is_some() {
         info!("post-quantum enabled (server will derive per-peer PSKs)");
     }
@@ -458,6 +464,20 @@ async fn run(config_path: PathBuf) -> Result<()> {
     }
     // TUN device is dropped here, removing the interface and its routes.
     Ok(())
+}
+
+/// The post-quantum private seed, to decapsulate each device's ciphertext into its PSK. A bad seed
+/// is an error: without it the server has no post-quantum keys, and those clients cannot connect.
+fn decode_pq_seed(iface: &InterfaceConfig) -> Result<Option<Vec<u8>>> {
+    let Some(text) = &iface.pq_private_seed else {
+        return Ok(None);
+    };
+    let seed = B64
+        .decode(text.trim())
+        .ok()
+        .filter(|seed| oxide_pq::public_from_seed(seed).is_some())
+        .context("pq_private_seed is not a valid seed (make one with `oxide-serverd pq-genkey`)")?;
+    Ok(Some(seed))
 }
 
 /// Build the server-side [`Transport`] the config selects, binding/listening on
@@ -531,8 +551,7 @@ async fn poll_control_plane<T: TunQueue>(
 ) {
     let client = ControlClient::new(&cp.url);
     let mut tick = tokio::time::interval(Duration::from_secs(cp.poll_interval_secs.max(1)));
-    // Relay listen ports we've already started (this server acting as a multihop entry).
-    let mut running_relays: HashSet<u16> = HashSet::new();
+    let mut relays = Relays::default();
     // PSK last applied per peer (by pubkey bytes), so we can detect a rotated PQ ciphertext and
     // recreate that peer's session — `reconcile` leaves existing peers untouched (4B rekey).
     let mut applied_psk: HashMap<[u8; 32], Option<[u8; 32]>> = HashMap::new();
@@ -560,21 +579,15 @@ async fn poll_control_plane<T: TunQueue>(
                 handle.reconcile(desired);
                 for p in rotated {
                     info!("rotating PSK for a peer (fresh handshake)");
-                    handle.replace_peer(p);
+                    handle.rotate_psk(p);
                 }
             }
             Err(e) => warn!(error = %e, "failed to fetch peers from control plane"),
         }
 
-        // Start any new relay routes for which this server is the entry.
+        // The relay routes for which this server is the entry.
         match client.fetch_relays(&cp.server_id, &cp.token).await {
-            Ok(relays) => {
-                for r in relays {
-                    if running_relays.insert(r.listen_port) {
-                        spawn_relay(r.listen_port, r.exit_endpoint).await;
-                    }
-                }
-            }
+            Ok(routes) => relays.sync(routes).await,
             Err(e) => warn!(error = %e, "failed to fetch relay routes"),
         }
 
@@ -597,30 +610,79 @@ async fn poll_control_plane<T: TunQueue>(
     }
 }
 
-/// Bind and spawn a relay forwarding `listen_port` to `exit_endpoint` (host:port).
-async fn spawn_relay(listen_port: u16, exit_endpoint: String) {
-    let exit = match tokio::net::lookup_host(&exit_endpoint)
-        .await
-        .ok()
-        .and_then(|mut a| a.next())
-    {
-        Some(addr) => addr,
-        None => {
-            warn!(exit = %exit_endpoint, "relay: cannot resolve exit endpoint");
-            return;
+/// The relays that run on this server as a multihop entry, by listen port.
+#[derive(Default)]
+struct Relays(HashMap<u16, RunningRelay>);
+
+struct RunningRelay {
+    exit_endpoint: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Relays {
+    /// Make the running relays the same as `routes`: stop the relays with a removed or changed
+    /// route, and start the others. A relay that does not start is tried again at the next call.
+    async fn sync(&mut self, routes: Vec<RelayEntry>) {
+        let wanted: HashMap<u16, String> = routes
+            .into_iter()
+            .map(|r| (r.listen_port, r.exit_endpoint))
+            .collect();
+        let stopped: Vec<u16> = self
+            .0
+            .iter()
+            .filter(|(port, relay)| {
+                relay.task.is_finished() || wanted.get(port) != Some(&relay.exit_endpoint)
+            })
+            .map(|(port, _)| *port)
+            .collect();
+        for port in stopped {
+            if let Some(relay) = self.0.remove(&port) {
+                relay.task.abort();
+                let _ = relay.task.await; // the port is free after this
+                info!(listen_port = port, "relay stopped");
+            }
         }
-    };
-    match Relay::bind(("0.0.0.0", listen_port), exit).await {
-        Ok(relay) => {
-            info!(listen_port, exit = %exit, "relay started (multihop entry)");
-            tokio::spawn(async move {
-                if let Err(e) = relay.run().await {
-                    warn!(listen_port, error = %e, "relay stopped");
+        for (port, exit_endpoint) in wanted {
+            if self.0.contains_key(&port) {
+                continue;
+            }
+            match start_relay(port, &exit_endpoint).await {
+                Ok(task) => {
+                    info!(listen_port = port, exit = %exit_endpoint, "relay started (multihop entry)");
+                    self.0.insert(
+                        port,
+                        RunningRelay {
+                            exit_endpoint,
+                            task,
+                        },
+                    );
                 }
-            });
+                Err(e) => warn!(
+                    listen_port = port, exit = %exit_endpoint, error = %format!("{e:#}"),
+                    "the relay did not start; it is tried again at the next poll"
+                ),
+            }
         }
-        Err(e) => warn!(listen_port, error = %e, "relay: failed to bind"),
     }
+}
+
+/// Bind and spawn a relay forwarding `listen_port` to `exit_endpoint` (host:port).
+async fn start_relay(listen_port: u16, exit_endpoint: &str) -> Result<tokio::task::JoinHandle<()>> {
+    let exit = tokio::net::lookup_host(exit_endpoint)
+        .await
+        .context("cannot resolve the exit endpoint")?
+        .next()
+        .context("the exit endpoint has no address")?;
+    // Dual-stack, like the tunnel port: a client can come over IPv4 or IPv6.
+    let listen = oxide_net_linux::bind_dual_stack(listen_port)
+        .and_then(tokio::net::UdpSocket::from_std)
+        .context("binding the relay port")?;
+    let relay = Relay::new(listen, exit);
+    Ok(tokio::spawn(async move {
+        if let Err(e) = relay.run().await {
+            warn!(listen_port, error = %e, "relay failed");
+        }
+    }))
 }
 
 /// Map a control-plane peer entry to engine params (server peers have no endpoint —
@@ -748,5 +810,68 @@ mod tests {
         });
         assert!(cfg.contains("[nat]"));
         assert!(!cfg.contains("egress =")); // auto → daemon detects
+    }
+
+    /// Whether a relay on `port` forwards a datagram to `exit`.
+    async fn reaches(port: u16, exit: &tokio::net::UdpSocket) -> bool {
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(b"x", ("127.0.0.1", port)).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), exit.recv_from(&mut [0; 8]))
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn relays_follow_the_routes_and_a_failed_start_is_tried_again() {
+        let free_port = || {
+            let socket = oxide_net_linux::bind_dual_stack(0).unwrap();
+            (socket.local_addr().unwrap().port(), socket)
+        };
+        let route = |listen_port, exit: &tokio::net::UdpSocket| RelayEntry {
+            listen_port,
+            exit_endpoint: exit.local_addr().unwrap().to_string(),
+        };
+        let exit_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exit_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Another program has the port at first.
+        let (port, blocker) = free_port();
+        let mut relays = Relays::default();
+        relays.sync(vec![route(port, &exit_a)]).await;
+        assert!(relays.0.is_empty());
+        drop(blocker);
+        relays.sync(vec![route(port, &exit_a)]).await;
+        assert!(reaches(port, &exit_a).await, "the relay is not tried again");
+
+        relays.sync(vec![route(port, &exit_b)]).await;
+        if relays.0.is_empty() {
+            relays.sync(vec![route(port, &exit_b)]).await;
+        }
+        assert!(reaches(port, &exit_b).await, "the relay has the old exit");
+
+        relays.sync(Vec::new()).await;
+        assert!(!reaches(port, &exit_b).await, "a removed route still works");
+    }
+
+    #[test]
+    fn a_bad_pq_seed_is_an_error() {
+        let decode = |seed: Option<&str>| {
+            let seed = seed.map_or(String::new(), |s| format!("pq_private_seed = \"{s}\""));
+            let cfg = Config::from_toml_str(&format!(
+                "[interface]
+                 private_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"
+                 address = \"10.8.0.1/24\"
+                 {seed}
+                 [[peer]]
+                 public_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"
+                 allowed_ips = [\"10.8.0.2/32\"]"
+            ));
+            decode_pq_seed(&cfg.unwrap().interface)
+        };
+        assert!(decode(None).unwrap().is_none());
+        let (seed, _) = oxide_pq::generate();
+        let text = B64.encode(&seed);
+        assert_eq!(decode(Some(&text)).unwrap(), Some(seed));
+        assert!(decode(Some("not base64")).is_err());
+        assert!(decode(Some(&text[..40])).is_err());
     }
 }

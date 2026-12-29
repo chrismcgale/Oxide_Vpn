@@ -1,4 +1,5 @@
 [package]
+license = "AGPL-3.0-or-later"
 name = "oxide-wg-core"
 version = "0.1.0"
 edition = "2021"
@@ -19,6 +20,7 @@ oxide-common = { path = "../common" }
 oxide-obfs = { path = "../obfs" }
 oxide-daita = { path = "../daita" }
 oxide-mimicry = { path = "../mimicry" }
+oxide-relay = { path = "../relay" }
 boringtun = { workspace = true }
 x25519-dalek = { workspace = true }
 tokio = { workspace = true }

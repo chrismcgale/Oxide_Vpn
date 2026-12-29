@@ -102,6 +102,13 @@ impl TransportKind {
         !matches!(self, TransportKind::Plain)
     }
 
+    /// The transport with this wire name (see [`Self::label`]).
+    pub fn from_label(name: &str) -> Option<Self> {
+        [Self::Plain, Self::Obfs, Self::Quic, Self::Mimic]
+            .into_iter()
+            .find(|kind| kind.label() == name)
+    }
+
     /// Short wire-name label, e.g. for status display (`plain`|`obfs`|`quic`|`mimic`).
     pub fn label(&self) -> &'static str {
         match self {
@@ -132,9 +139,15 @@ pub struct InterfaceConfig {
     #[serde(default)]
     pub mtu: Option<u32>,
 
-    /// DNS server to install while the tunnel is up (client-side; used from M4 on).
+    /// DNS server to install while the tunnel is up (client-side). A full tunnel needs it, or
+    /// [`Self::keep_system_dns`].
     #[serde(default)]
     pub dns: Option<IpAddr>,
+
+    /// Permit a full tunnel with no `dns`. The system resolver is usually on the local network,
+    /// so the DNS queries then go around the tunnel.
+    #[serde(default)]
+    pub keep_system_dns: bool,
 
     /// Stealth mode: a 32-byte pre-shared obfuscation key (base64). When set, all
     /// WireGuard datagrams are wrapped by the obfuscation layer so DPI can't fingerprint
@@ -200,6 +213,11 @@ impl InterfaceConfig {
     /// lost and bulk TCP stalled. wg-core has a test that keeps this in step with the cell.
     pub const DAITA_MAX_MTU: u32 = 1405;
 
+    /// The largest tunnel MTU that the engine can carry (`oxide_wg_core::MAX_MTU`).
+    pub const MAX_MTU: u32 = 2016;
+    /// The smallest IPv4 datagram that each host must accept.
+    pub const MIN_MTU: u32 = 576;
+
     /// The tunnel MTU: the configured value (default 1420), clamped to
     /// [`Self::DAITA_MAX_MTU`] when DAITA is on.
     pub fn mtu(&self) -> u32 {
@@ -208,6 +226,21 @@ impl InterfaceConfig {
             mtu.min(Self::DAITA_MAX_MTU)
         } else {
             mtu
+        }
+    }
+
+    /// An error if the configured MTU is not usable. A larger packet than the engine's buffers
+    /// is lost.
+    pub fn check_mtu(&self) -> Result<()> {
+        match self.mtu {
+            Some(mtu) if !(Self::MIN_MTU..=Self::MAX_MTU).contains(&mtu) => {
+                Err(Error::Config(format!(
+                    "mtu = {mtu} is not from {} to {}",
+                    Self::MIN_MTU,
+                    Self::MAX_MTU
+                )))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -228,6 +261,14 @@ pub struct NatConfig {
     /// the interface owning the default route.
     #[serde(default)]
     pub egress: Option<String>,
+    /// Networks that the clients can use in addition to the internet: private networks behind the
+    /// server, or addresses of the server itself. By default a client can use only the internet
+    /// and the DNS service of the server.
+    #[serde(default)]
+    pub allow: Vec<IpNet>,
+    /// Let the clients of this server send packets to each other.
+    #[serde(default)]
+    pub client_to_client: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -259,7 +300,7 @@ impl Config {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let text = std::fs::read_to_string(path)?;
+        let text = crate::secret_file::read_to_string(path.as_ref())?;
         Self::from_toml_str(&text)
     }
 
@@ -276,6 +317,7 @@ impl Config {
                 ));
             }
         }
+        self.interface.check_mtu()?;
         if self.interface.daita && !self.interface.transport_kind().is_stealth() {
             return Err(Error::Config(
                 "daita = true requires a stealth transport (set transport = \
@@ -301,6 +343,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_mtu_that_the_engine_cannot_carry_is_an_error() {
+        let load = |mtu: u32| {
+            Config::from_toml_str(&format!(
+                "[interface]
+                 private_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"
+                 address = \"10.8.0.2/24\"
+                 mtu = {mtu}
+                 [[peer]]
+                 public_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"
+                 allowed_ips = [\"10.8.0.1/32\"]"
+            ))
+        };
+        assert!(load(InterfaceConfig::MAX_MTU).is_ok());
+        assert!(load(InterfaceConfig::MAX_MTU + 1).is_err());
+        assert!(load(InterfaceConfig::MIN_MTU - 1).is_err());
+    }
 
     #[test]
     fn daita_clamps_the_mtu_to_fit_a_cell() {

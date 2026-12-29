@@ -71,7 +71,7 @@ echo "  account: ${ACCT:0:4}…"
 
 echo "== connect (auto-select, always-on) =="
 ip netns exec "$CLI" env RUST_LOG=info "$CLIENT" connect \
-    --control-plane "$CPURL" --account "$ACCT" --key-file "$KEYFILE" >"$DIR/cli.log" 2>&1 &
+    --control-plane "$CPURL" --account "$ACCT" --key-file "$KEYFILE" --keep-system-dns >"$DIR/cli.log" 2>&1 &
 CLI_PID=$!
 
 # Helper: first exit id in a stream of connecting lines (empty if none; never fails set -e).
