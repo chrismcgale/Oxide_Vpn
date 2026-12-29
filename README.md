@@ -140,7 +140,10 @@ Any person can make an account, so a censor can find the servers.
 
 ### Clients
 
-- A CLI, a privileged agent with a Unix-socket API, and a terminal UI (`oxide-tui`).
+- A CLI, a privileged agent with a Unix-socket API, and a terminal UI (`oxide-tui`). The terminal
+  UI needs no root if the user is in the group `oxide` (`sudo groupadd oxide`, then
+  `sudo usermod -aG oxide <user>`). Without the group, only root can use the agent. A member can
+  send all traffic of the host to a server of their choice.
 - An operator console (`oxide-admin-tui`) with fleet status, alerts, and token rotation.
 - Linux only. The macOS and Windows backends compile, but routing and the kill switch are not done.
 

@@ -41,6 +41,7 @@ An application can protect its plaintext after the exit with TLS or a similar pr
 | Blocks WireGuard by its header or packet sizes | `obfs`, `quic` or `mimic` changes the outer format. | Codec and loopback tests. No test against a real filter. |
 | Sends probes to find servers | `quic` gives no answer without a valid token, or the answer of a decoy. | Transport and decoy tests |
 | Uses an account to reach the networks behind the server, its services, or other clients | The nftables rules of `[nat]` drop private, link-local and multicast destinations, new connections to the server itself (not ICMP and DNS), and traffic between clients. `[nat] allow` and `client_to_client` open them. A server with no `[nat]` section has no such rules. | `net-linux/tests/live.rs` |
+| Controls the agent as another local user | The socket has mode 0660 for the group `oxide`, or 0600 without that group. The agent also checks the credentials of each connection. | `oxide-agentd/src/access.rs` |
 | Reads secret files as another local user | Files have mode 0600 from the moment that they are opened. | `secret_file.rs`, `provision_mode.rs` |
 
 ## What Oxide does not protect against
@@ -64,7 +65,7 @@ An application can protect its plaintext after the exit with TLS or a similar pr
   They are not valid sessions, and a careful observer can tell.
 - **Traffic during a reconnect without the kill switch.** It uses the normal route.
 - **Identification above the network.** Browser fingerprints, cookies and logins still work.
-- **A compromised client device**, or a local process with root. Every local process can also send
+- **A compromised client device**, a local process with root, or a member of the group `oxide`. Every local process can also send
   packets to the permitted server and control-plane ports.
 - **Secrets in arguments.** `manifest --key` and `--admin-token` are visible to other local users
   in `/proc`. `OXIDE_ADMIN_TOKEN` avoids this for the token.

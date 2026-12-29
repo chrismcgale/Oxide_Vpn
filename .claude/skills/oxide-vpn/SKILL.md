@@ -46,7 +46,7 @@ sudo target/debug/oxide-client connect --control-plane http://cp:8080 --account 
 sudo target/debug/oxide-client connect --control-plane http://cp:8080 --account <n> --exit se-1 --entry de-1
 
 # TUI client (agent runs as root; TUI runs as your user):
-sudo target/debug/oxide-agentd &                  # privileged agent on /run/oxide/agent.sock
+sudo target/debug/oxide-agentd &                  # privileged agent on /run/oxide/agent.sock (group `oxide` or root)
 target/debug/oxide-tui --control-plane http://cp:8080 --account <n>   # ↑/↓ select · Enter connect · d disconnect · q quit
 ```
 
@@ -160,6 +160,7 @@ Data flow and boringtun contracts are documented at the top of `crates/wg-core/s
 
 ## Changelog / Decisions (newest first)
 
+- **2026-12-29 — Access to the agent.** The socket had mode 0755 and owner root, so `oxide-tui` could not connect without root. It is now 0660 for the group `oxide` (or `--socket-group`), and 0600 if the group does not exist. It is never open to all users, because `Connect` can send all traffic to any server. The agent also checks `SO_PEERCRED` and `SO_PEERGROUPS` for each connection. A new `/run/oxide` has mode 0750.
 - **2026-12-29 — A client gets only the internet.** The `forward` chain accepted all traffic from `oxide0`, so any account could reach the private networks behind a server, the cloud metadata service (169.254.169.254) and the other clients. The rules of `[nat]` now drop these, and also new connections to the server itself, except ICMP and port 53. `[nat] allow = [CIDR...]` and `client_to_client = true` permit more. **Upgrade:** if the clients use a DNS server with a private address that is not on the VPN server, or an internal service, put its address in `allow`. New live test: `crates/net-linux/tests/live.rs`.
 - **2026-12-29 — An account has limits, and idle devices go away.** One account could register keys until a server had no free address, and no row was ever deleted. Now: 16 VPN devices and 32 mesh devices for each account (`serve --max-devices`, `--max-mesh-devices`), `POST /v1/devices/remove` (used by "new identity" and by `oxide-client remove-devices`), and `POST /v1/devices/renew`, which a connected client calls each 12 h. The control plane removes a device after 30 days with no use. The new column `last_seen` keeps only the day. Rows from an older version start their 30 days at the upgrade.
 - **2026-12-29 — Rate limits by client, not by proxy.** All requests through the recommended TLS proxy had one address, so 5 servers used the full limit. VPN server requests now have no limit. `serve --trusted-proxy <IP|CIDR>` uses the `X-Forwarded-For` header of that proxy only. IPv6 clients count by `/64`, old entries go away, and one address can make 10 accounts each hour (`--max-accounts-per-hour`). **Set `--trusted-proxy` if there is a proxy:** without it all clients share the account limit too.

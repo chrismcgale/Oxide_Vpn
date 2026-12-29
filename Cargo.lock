@@ -1713,6 +1713,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "oxide-client-core",
  "oxide-common",
  "oxide-control-client",
