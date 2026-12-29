@@ -1,7 +1,7 @@
 # Threat model
 
 This file says what Oxide protects, from whom, and what it does not protect. Oxide has no
-independent security audit. Do not use it to protect a person at risk.
+independent security audit. Do not rely on it yet where your safety depends on it.
 
 ## Assets
 
