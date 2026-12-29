@@ -15,8 +15,8 @@
 #
 # In all parts the host also sends DNS queries to the server in resolv.conf. The operator's DNS
 # address is the same as the address of the resolver on the client's local network, which is the
-# worst case: only a host route keeps the queries in the tunnel. The client has a private copy of
-# /etc/resolv.conf, so the test does not change the file of the host.
+# worst case: only a host route keeps the queries in the tunnel. The client has a private
+# /etc, so the test does not change the files of the host.
 #
 # Before the client starts, a control capture must SEE the test traffic on both families. If it
 # does not, the test cannot detect a leak and it fails.
@@ -176,7 +176,9 @@ ACCT=$(ip netns exec "$CLI" "$CLIENT" account --control-plane "$CPURL" | tr -dc 
 
 # Test traffic: UDP to the internet host on both families and, with "onlink", also to the
 # gateway, which is reachable with no default route.
-RESOLV="$DIR/resolv.conf"
+mkdir "$DIR/etc"
+cp /etc/hosts /etc/nsswitch.conf /etc/passwd /etc/ld.so.cache "$DIR/etc/" 2>/dev/null || true
+RESOLV="$DIR/etc/resolv.conf"
 printf 'nameserver %s\n' "$LAN_DNS" | tee "$RESOLV" >"$DIR/resolv.orig"
 start_traffic() {
     ip netns exec "$CLI" bash -c '
@@ -217,10 +219,12 @@ assert_only() {
     fi
 }
 
-# Run the client with a private /etc/resolv.conf.
+# Run the client with a private /etc. Also hide systemd-resolved: `resolvectl` in a namespace
+# finds the index of oxide0 there, and the host's daemon uses it for a link of the host.
 as_client() {
-    exec ip netns exec "$CLI" unshare -m bash -c \
-        'mount --bind "$1" /etc/resolv.conf && shift && exec "$@"' _ "$RESOLV" "$@"
+    exec ip netns exec "$CLI" unshare -m bash -c '
+        [ ! -d /run/systemd/resolve ] || mount -t tmpfs none /run/systemd/resolve
+        mount --bind "$1" /etc && shift && exec "$@"' _ "$DIR/etc" "$@"
 }
 start_client() { # start_client <log> <args...>
     local log=$1; shift
