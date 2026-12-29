@@ -207,65 +207,90 @@ async fn kill_switch_replaces_its_rules_and_drops_the_rest() {
     assert!(send(old).is_ok());
 }
 
-/// A network namespace behind the host, like a container: 10.60.0.2 on `guest0`.
-struct Guest(std::process::Child);
+/// A different network namespace.
+struct Namespace(std::process::Child);
 
-impl Guest {
+impl Namespace {
     fn new() -> Self {
         let child = Command::new("unshare").args(["-n", "sleep", "120"]).spawn();
-        let guest = Guest(child.unwrap());
+        let namespace = Namespace(child.unwrap());
         // `unshare` needs a moment to enter the new namespace.
         let own = std::fs::read_link("/proc/self/ns/net").unwrap();
-        let theirs = format!("/proc/{}/ns/net", guest.0.id());
+        let theirs = format!("/proc/{}/ns/net", namespace.pid());
         while std::fs::read_link(&theirs).unwrap() == own {
             std::thread::sleep(Duration::from_millis(10));
         }
+        namespace
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    /// Run a command in the namespace. Returns its output.
+    fn sh(&self, cmd: &str) -> String {
+        let pid = self.pid().to_string();
+        let out = Command::new("nsenter")
+            .args(["-t", &pid, "-n", "sh", "-ec", cmd])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Send 50 datagrams to an address.
+    fn send(&self, to: &str) {
+        self.sh(&format!(
+            "python3 -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(50): s.sendto(b\"x\", (\"{to}\", 9))'"
+        ));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl Drop for Namespace {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The number of packets in the output of `ip -s -j link show`. `direction` is `rx` or `tx`.
+fn packets(link: &str, direction: &str) -> u64 {
+    let counters = link.split(&format!("\"{direction}\":")).nth(1).unwrap();
+    let count = counters.split("\"packets\":").nth(1).unwrap();
+    let digits: String = count.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap()
+}
+
+/// A network namespace behind the host, like a container: 10.60.0.2 on `guest0`.
+struct Guest(Namespace);
+
+impl Guest {
+    fn new() -> Self {
+        let guest = Guest(Namespace::new());
         sh(&format!(
             "ip link add guest0 type veth peer name eth0 netns {}
             ip addr add 10.60.0.1/24 dev guest0
             ip link set guest0 up
             sysctl -qw net.ipv4.ip_forward=1
             ip neigh replace 10.50.0.1 lladdr 02:00:00:00:00:01 dev veth0",
-            guest.0.id()
+            guest.0.pid()
         ))
         .unwrap();
-        guest.sh("ip addr add 10.60.0.2/24 dev eth0
+        guest.0.sh("ip addr add 10.60.0.2/24 dev eth0
             ip link set eth0 up
             ip route add default via 10.60.0.1");
         guest
     }
 
-    fn sh(&self, cmd: &str) {
-        let pid = self.0.id().to_string();
-        let out = Command::new("nsenter")
-            .args(["-t", &pid, "-n", "sh", "-ec", cmd])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-    }
-
     /// Send 50 datagrams to the internet. Returns how many left the host on `veth0`.
     fn send_out(&self) -> u64 {
-        let sent = || -> u64 {
-            let line = sh("ip -s -j link show veth0").unwrap();
-            let tx = line.split("\"tx\":").nth(1).unwrap();
-            let packets = tx.split("\"packets\":").nth(1).unwrap();
-            let digits: String = packets.chars().take_while(char::is_ascii_digit).collect();
-            digits.parse().unwrap()
-        };
+        let sent = || packets(&sh("ip -s -j link show veth0").unwrap(), "tx");
         let before = sent();
-        self.sh("python3 -c 'import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-for _ in range(50): s.sendto(b\"x\", (\"192.0.2.1\", 9))'");
-        std::thread::sleep(Duration::from_millis(100));
+        self.0.send("192.0.2.1");
         sent() - before
-    }
-}
-
-impl Drop for Guest {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 
@@ -284,6 +309,42 @@ async fn kill_switch_blocks_traffic_that_the_host_forwards() {
 
     release_kill_switch().await.unwrap();
     assert!(guest.send_out() >= 50);
+}
+
+/// The VPN server is at the other end of `oxide0`. It can answer a guest of the host, but it cannot
+/// start a connection to one.
+#[tokio::test]
+#[ignore = "installs firewall rules; run in a private network namespace"]
+async fn kill_switch_lets_only_replies_into_the_host_networks() {
+    underlay();
+    let (guest, vpn_server) = (Guest::new(), Namespace::new());
+    sh(&format!(
+        "ip link add oxide0 type veth peer name eth0 netns {}
+        ip addr add 10.8.0.2/24 dev oxide0
+        ip link set oxide0 up",
+        vpn_server.pid()
+    ))
+    .unwrap();
+    vpn_server.sh("ip addr add 10.8.0.1/24 dev eth0
+        ip link set eth0 up
+        ip route add default via 10.8.0.2");
+    let received = || packets(&guest.0.sh("ip -s -j link show eth0"), "rx");
+    let send_in = || {
+        let before = received();
+        vpn_server.send("10.60.0.2");
+        received() - before
+    };
+    assert!(send_in() >= 50, "the test cannot see the packets");
+
+    let server: SocketAddr = "10.50.0.3:51820".parse().unwrap();
+    killswitch::enable("oxide0", &[PermittedEndpoint::udp(server)]).unwrap();
+    // The guest has no program on the port, so conntrack never saw an answer: the flow is new.
+    let entered = send_in();
+    assert!(entered < 10, "{entered} packets of the server entered");
+    guest.0.sh("ping -c 1 -W 2 10.8.0.1");
+
+    release_kill_switch().await.unwrap();
+    sh("ip link del oxide0").unwrap();
 }
 
 /// Start a tunnel and drop it with no teardown, like `kill -9`.
