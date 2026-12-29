@@ -15,9 +15,8 @@
 2. **DAITA usability.** The queue limit is done (200 ms). The rate is still fixed at about
    2.3 Mbit/s (1440 B every 5 ms). Let it follow demand inside a padding budget (the
    maybenot model).
-3. **Data-plane throughput.** 1.6 Gbit/s on one stream. Batch UDP I/O (`recvmmsg` and
+3. **Data-plane throughput.** 2.9 Gbit/s on one stream, and 4.6 for kernel WireGuard on the same host. Batch UDP I/O (`recvmmsg` and
    `sendmmsg`, UDP GSO and GRO), and use a multi-queue TUN with one worker per queue.
-   Compare against kernel WireGuard in `netns-bench.sh` (needs the `wireguard` module).
 4. **Fuzzing.** `wg-core/tests/untrusted_input.rs` changes valid datagrams at random and gives
    them to the decoders and to a running engine. It has no coverage feedback. Add `cargo-fuzz`
    targets for the obfs, QUIC Initial and DAITA decoders, and a short run in CI.
