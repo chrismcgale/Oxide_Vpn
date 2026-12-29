@@ -5,8 +5,7 @@ server and a control plane, with privacy as the first design goal. The tunnel is
 WireGuard, through [boringtun](https://github.com/cloudflare/boringtun). Linux is the only platform
 with full support.
 
-Oxide has no independent security audit, and it has not operated as a public service. Do not rely on it yet
-where your safety depends on it.
+Oxide has no independent security audit, and it has not operated as a public service. Please review it before you apply it to safety-critical systems.
 
 ![Terminal recording of oxide-tui: kill switch on, connect to fra-1, new identity on nyc-1, disconnect](docs/figures/tui.gif)
 
