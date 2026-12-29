@@ -1965,6 +1965,7 @@ dependencies = [
  "oxide-mimicry",
  "oxide-obfs",
  "oxide-pq",
+ "oxide-relay",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
