@@ -1,7 +1,7 @@
 # Handoff
 
 > **Current status.** Branch `feat/followups`. It corrects the 18 findings of an external security
-> review, and the README claims that the code did not support. The newest entries of the SKILL
+> review and the points of its independent check, and the README claims that the code did not support. The newest entries of the SKILL
 > changelog have the details, and the options for operators (`--trusted-proxy`, `[nat] allow`,
 > `--socket-group`). It also has multihop over IPv6, a tie by delay between servers, a rotation of
 > the post-quantum key with no lost traffic, and the DAITA queue limit. The live scripts pass in

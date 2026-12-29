@@ -999,7 +999,9 @@ where
                 let wait = reconnect::backoff(attempt, &policy);
                 warn!(
                     error = %format!("{e:#}"), ?wait,
-                    "cannot find the control plane, so the kill switch is not active yet; retrying"
+                    "cannot find the control plane, so this session has no kill switch yet; retrying. \
+                     The kill switch of a crashed client also blocks DNS: `oxide-client unblock` \
+                     removes it"
                 );
                 if sleep_or_stop(wait, &mut stop).await {
                     return Ok(());
