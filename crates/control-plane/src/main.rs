@@ -59,7 +59,8 @@ enum Cmd {
         /// The server's WireGuard public key (base64).
         #[arg(long)]
         public_key: String,
-        /// Public UDP endpoint, host:port.
+        /// Public endpoint, IP:port (IPv6: [address]:port). A name does not work: with the kill
+        /// switch, the client cannot look it up.
         #[arg(long)]
         endpoint: String,
         /// Tunnel subnet the server hands out, e.g. 10.8.0.0/24.

@@ -42,7 +42,7 @@ An application can protect its plaintext after the exit with TLS or a similar pr
 | Sends probes to find servers | `quic` gives no answer without a valid token, or the answer of a decoy. | Transport and decoy tests |
 | Uses an account to reach the networks behind the server, its services, or other clients | The nftables rules of `[nat]` drop private, link-local and multicast destinations, new connections to the server itself (not ICMP and DNS), and traffic between clients. `[nat] allow` and `client_to_client` open them. A server with no `[nat]` section has no such rules. | `net-linux/tests/live.rs` |
 | Controls the agent as another local user | The socket has mode 0660 for the group `oxide`, or 0600 without that group. The agent also checks the credentials of each connection. | `oxide-agentd/src/access.rs` |
-| Reads secret files as another local user | Files have mode 0600 from the moment that they are opened. | `secret_file.rs`, `provision_mode.rs` |
+| Reads secret files as another local user | The files that Oxide writes have mode 0600 from the moment that they are opened. For a file that a person made (`server.toml`, `client.toml`, `admin.toml`), there is only a warning if other users can read it. | `secret_file.rs`, `provision_mode.rs` |
 
 ## What Oxide does not protect against
 

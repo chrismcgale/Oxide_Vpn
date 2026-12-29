@@ -114,7 +114,11 @@ Prometheus metrics. It uses SQLite, or Postgres if more than one node shares the
 - An account can have 16 VPN devices and 32 mesh devices. A device with no use for 30 days goes
   away. `oxide-client remove-devices` removes devices immediately.
 - It knows the account, the devices, the current server and the source address of each request.
-- Secret files (`server.toml`, device keys, the SQLite file) have mode 0600. They are not encrypted.
+- Oxide writes its secret files (a provisioned `server.toml`, device keys, the SQLite file) with mode
+  0600. They are not encrypted. For a file that you make yourself, Oxide gives a warning if other
+  users can read it.
+- A server needs an IP address as its endpoint, not a name. `add-server` refuses a name, a bad key
+  and a transport without its key.
 
 ### Privacy features
 
