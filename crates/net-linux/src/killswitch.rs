@@ -169,6 +169,22 @@ pub fn disable() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// `unblock` said that the traffic was free when a normal user could not remove the rules.
+    #[test]
+    fn a_removal_without_privilege_is_an_error() {
+        // Capabilities belong to a thread, so this is correct also when root runs the tests.
+        let result = std::thread::spawn(|| {
+            let header = [0x2008_0522u32, 0]; // version 3, this thread
+            let none = [0u32; 6];
+            // SAFETY: the two arrays have the size that version 3 of the call reads.
+            let rc = unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), none.as_ptr()) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            disable()
+        });
+        let error = result.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
+
     #[test]
     fn permits_only_lo_the_tunnel_and_the_given_endpoints() {
         let server = PermittedEndpoint::udp("203.0.113.7:51820".parse().unwrap());

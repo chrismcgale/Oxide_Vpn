@@ -13,7 +13,7 @@ Mullvad and NordLynx. Linux is the primary platform.
 *The real `oxide-tui` with the agent and three servers in network namespaces, at 2.5x speed. The
 keys are below the screen. The delays to the servers are simulated.*
 
-The size is approximately 20,000 lines of Rust in 21 crates, with 204 tests that need no root.
+The size is approximately 24,000 lines of Rust in 21 crates, with 238 tests that need no root.
 Oxide has no independent security audit. Do not use it to protect a person at risk.
 [THREAT_MODEL.md](THREAT_MODEL.md) says what it protects, from whom, and what it stores.
 

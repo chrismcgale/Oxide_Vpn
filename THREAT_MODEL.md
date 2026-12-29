@@ -69,9 +69,11 @@ An application can protect its plaintext after the exit with TLS or a similar pr
   packets to the permitted server and control-plane ports.
 - **Secrets in arguments.** `manifest --key` and `--admin-token` are visible to other local users
   in `/proc`. `OXIDE_ADMIN_TOKEN` avoids this for the token.
-- **Denial of service.** The server limits handshakes. The control plane limits requests and new
-  accounts by address, and the devices of each account. A person with many addresses can still make
-  many accounts and use all the tunnel addresses of a server. There is no other protection.
+- **Denial of service.** The server limits handshakes, relay clients, probes and `mimic`
+  connections. A datagram that is not authentic cannot move the endpoint of a client. The control
+  plane limits requests and new accounts by address, and the devices of each account. A person with
+  many addresses can still make many accounts and use all the tunnel addresses of a server. There
+  is no other protection.
 
 ## The kill switch and a disconnect
 
