@@ -165,20 +165,21 @@ async fn handle_key(app: &mut App, code: KeyCode) {
     }
 }
 
-/// Measure latency to every visible server concurrently (a manual "TCP ping" sweep).
+/// Measure latency to every visible server concurrently (a manual delay sweep).
 async fn probe_latencies(app: &mut App) {
-    let targets: Vec<(String, String)> = app
+    let targets: Vec<(String, String, oxide_common::PublicKey)> = app
         .visible()
         .iter()
-        .map(|s| (s.id.clone(), s.endpoint.clone()))
+        .map(|s| (s.id.clone(), s.endpoint.clone(), s.public_key))
         .collect();
     if targets.is_empty() {
         return;
     }
     app.message = format!("pinging {} servers…", targets.len());
-    let probes = targets.into_iter().map(|(id, endpoint)| async move {
-        let rtt = oxide_client_core::latency::tcp_ping(
+    let probes = targets.into_iter().map(|(id, endpoint, key)| async move {
+        let rtt = oxide_client_core::latency::ping(
             &endpoint,
+            key,
             oxide_client_core::latency::DEFAULT_TIMEOUT,
         )
         .await;

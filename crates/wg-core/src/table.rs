@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::rate_limiter::RateLimiter;
-use boringtun::noise::{HandshakeInit, Tunn};
+use boringtun::noise::{HandshakeInit, Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey as XPublicKey, StaticSecret};
 
 use crate::peer::Peer;
+use crate::probe;
 use crate::router::AllowedIps;
 use crate::PeerParams;
 
@@ -38,6 +39,9 @@ pub struct PeerTable {
     rate_limiter: Arc<RateLimiter>,
     /// A limiter with no limit for each `Tunn`. The engine has already counted the message.
     no_limit: Arc<RateLimiter>,
+    /// A limiter that always says "under load", to check the first MAC of a probe and to make
+    /// its answer. See [`PeerTable::answer_probe`].
+    probe_limiter: Arc<RateLimiter>,
 }
 
 /// boringtun gives a `Tunn` 256 session indices: its number in the upper 24 bits, and a counter.
@@ -51,6 +55,7 @@ impl PeerTable {
         PeerTable {
             rate_limiter: Arc::new(RateLimiter::new(&static_public, handshake_limit)),
             no_limit: Arc::new(RateLimiter::new(&static_public, u64::MAX)),
+            probe_limiter: Arc::new(RateLimiter::new(&static_public, 0)),
             static_private,
             static_public,
             next_index: 0,
@@ -62,6 +67,30 @@ impl PeerTable {
 
     pub fn rate_limiter(&self) -> Arc<RateLimiter> {
         self.rate_limiter.clone()
+    }
+
+    /// The answer to a probe (see [`crate::probe`]), with the length of the probe. `None` if the
+    /// datagram is not a probe for this server.
+    pub fn answer_probe(&self, src: IpAddr, datagram: &[u8]) -> Option<Vec<u8>> {
+        let initiation = datagram.get(..probe::INITIATION_LEN)?;
+        // Checks the first MAC, so only a sender that knows our public key gets more work.
+        let mut reply = [0u8; 64];
+        let result = self
+            .probe_limiter
+            .verify_packet(Some(src), initiation, &mut reply);
+        let Err(TunnResult::WriteToNetwork(reply)) = result else {
+            return None;
+        };
+        let Packet::HandshakeInit(packet) = Tunn::parse_incoming_packet(initiation).ok()? else {
+            return None;
+        };
+        let half = parse_handshake_anon(&self.static_private, &self.static_public, &packet);
+        if half.ok()?.peer_static_public != probe::probe_public().to_bytes() {
+            return None;
+        }
+        let mut answer = reply.to_vec();
+        answer.resize(datagram.len(), 0);
+        Some(answer)
     }
 
     /// A number that no live `Tunn` has.

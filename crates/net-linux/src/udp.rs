@@ -26,8 +26,8 @@ fn enlarge_buffers(sock: &Socket) -> io::Result<usize> {
         (libc::SO_RCVBUFFORCE, libc::SO_RCVBUF),
         (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF),
     ] {
-        if set_int(sock, force, size).is_err() {
-            set_int(sock, plain, size)?;
+        if set_option(sock, libc::SOL_SOCKET, force, size).is_err() {
+            set_option(sock, libc::SOL_SOCKET, plain, size)?;
         }
     }
     let got = sock.recv_buffer_size()?;
@@ -41,12 +41,81 @@ fn enlarge_buffers(sock: &Socket) -> io::Result<usize> {
     Ok(got)
 }
 
-fn set_int(sock: &Socket, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
+/// The MTU that the kernel knows for the path to `dest`: the MTU of the outgoing link, or less if
+/// a router reported less. No packet is sent.
+pub fn path_mtu(dest: SocketAddr) -> io::Result<u32> {
+    let v6 = dest.is_ipv6();
+    let local: SocketAddr = if v6 {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = UdpSocket::bind(local)?;
+    sock.connect(dest)?;
+    let (level, option) = if v6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_MTU)
+    };
+    let mut mtu: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the fd is open, and the pointer and length describe one `c_int`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            level,
+            option,
+            (&raw mut mtu).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u32::try_from(mtu).map_err(io::Error::other)
+}
+
+/// Make each datagram of the socket go with "don't fragment", also above the path MTU that the
+/// kernel knows. A datagram that is larger than the outgoing link gives an error. For probes.
+pub fn dont_fragment(sock: &UdpSocket) -> io::Result<()> {
+    let options = [
+        (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_PROBE,
+        ),
+        (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_PROBE,
+        ),
+    ];
+    // A dual-stack socket needs both. An IPv4 socket refuses the second one.
+    let mut set = 0;
+    let mut last = None;
+    for (level, option, value) in options {
+        match set_option(sock, level, option, value) {
+            Ok(()) => set += 1,
+            Err(e) => last = Some(e),
+        }
+    }
+    match last {
+        Some(e) if set == 0 => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn set_option(
+    sock: &impl AsRawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
     // SAFETY: the fd is open, and the pointer and length describe one `c_int`.
     let rc = unsafe {
         libc::setsockopt(
             sock.as_raw_fd(),
-            libc::SOL_SOCKET,
+            level,
             option,
             (&raw const value).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,

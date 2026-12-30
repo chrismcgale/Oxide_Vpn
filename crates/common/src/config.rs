@@ -218,6 +218,15 @@ impl InterfaceConfig {
     /// The smallest IPv4 datagram that each host must accept.
     pub const MIN_MTU: u32 = 576;
 
+    /// The largest tunnel MTU, up to [`Self::DEFAULT_MTU`], whose packets fit a link or path of
+    /// `link_mtu`. The outer headers are IP (20 or 40 bytes), UDP (8) and WireGuard (32).
+    pub fn mtu_for_link(link_mtu: u32, ipv6_underlay: bool) -> u32 {
+        let overhead = if ipv6_underlay { 80 } else { 60 };
+        link_mtu
+            .saturating_sub(overhead)
+            .clamp(Self::MIN_MTU, Self::DEFAULT_MTU)
+    }
+
     /// The tunnel MTU: the configured value (default 1420), clamped to
     /// [`Self::DAITA_MAX_MTU`] when DAITA is on.
     pub fn mtu(&self) -> u32 {
@@ -360,6 +369,18 @@ mod tests {
         assert!(load(InterfaceConfig::MAX_MTU).is_ok());
         assert!(load(InterfaceConfig::MAX_MTU + 1).is_err());
         assert!(load(InterfaceConfig::MIN_MTU - 1).is_err());
+    }
+
+    #[test]
+    fn the_mtu_follows_the_link() {
+        let mtu = InterfaceConfig::mtu_for_link;
+        assert_eq!(mtu(1500, false), 1420);
+        assert_eq!(mtu(1500, true), 1420);
+        assert_eq!(mtu(1460, false), 1400, "a cloud network");
+        assert_eq!(mtu(1460, true), 1380);
+        assert_eq!(mtu(1492, false), 1420, "PPPoE");
+        assert_eq!(mtu(9000, false), 1420, "no larger than the default");
+        assert_eq!(mtu(100, false), InterfaceConfig::MIN_MTU);
     }
 
     #[test]

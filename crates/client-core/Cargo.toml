@@ -21,5 +21,6 @@ tracing = { workspace = true }
 base64 = "0.22"
 
 [dev-dependencies]
+oxide-wg-core = { path = "../wg-core", features = ["test-util"] }
 oxide-common = { path = "../common" }
 oxide-control-plane = { path = "../control-plane" }

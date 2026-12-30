@@ -31,6 +31,7 @@ use oxide_wg_core::{Daita, Engine, EngineHandle, MimicTransport, PeerParams, Tra
 
 mod host;
 pub mod latency;
+mod mtu;
 pub mod reconnect;
 pub mod split;
 #[cfg(test)]
@@ -65,7 +66,7 @@ pub struct ConnectRequest {
     /// Server ids to avoid when auto-selecting (used on reconnect to skip a just-failed
     /// server). Ignored when an explicit `server`/`exit` is set.
     pub exclude: Vec<String>,
-    /// Break a tie between servers with equal load by a TCP probe to each. The kill switch blocks
+    /// Break a tie between servers with equal load by a delay probe to each. The kill switch blocks
     /// these probes, so [`run_supervised`] turns this off when the switch is on.
     pub measure_delay: bool,
     /// If set (and the connection is post-quantum + single-hop), rotate the PQ-derived PSK on
@@ -214,10 +215,13 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
 /// The nearest of servers with equal load. The first one, if there is no measurement.
 async fn nearest_server<'a>(tied: &[&'a ServerInfo], measure: bool) -> Option<&'a ServerInfo> {
     if measure && tied.len() > 1 {
-        let endpoints: Vec<&str> = tied.iter().map(|s| s.endpoint.as_str()).collect();
-        if let Some(i) = latency::nearest(&endpoints, latency::CHOICE_TIMEOUT).await {
+        if let Some(i) = latency::nearest(tied, latency::CHOICE_TIMEOUT).await {
             return Some(tied[i]);
         }
+        warn!(
+            "no server answered a delay probe, so the first one is used. A firewall that drops \
+             TCP hides a server with a stealth transport or an older version"
+        );
     }
     tied.first().copied()
 }
@@ -507,6 +511,13 @@ where
     info!(iface = IFNAME, addr = %iface.address, mtu = iface.mtu(), "interface up");
     // Only one process can have the interface, so all that is left is from a crashed client.
     host::recover(&nl).await?;
+    // Before any route changes, so that the probes take the path of the tunnel's own packets.
+    if let Some(mtu) = mtu::choose(iface, &peers).await {
+        nl.set_up_mtu(tun_idx, mtu)
+            .await
+            .context("setting the tunnel MTU")?;
+        info!(mtu, "tunnel MTU set for the path to the server");
+    }
 
     let mut state = HostState::default();
     let result = configure_and_run(

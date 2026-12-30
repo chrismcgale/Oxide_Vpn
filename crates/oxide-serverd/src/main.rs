@@ -373,10 +373,17 @@ async fn run(config_path: PathBuf) -> Result<()> {
 
     // Interface: TUN + address + MTU + up (over netlink).
     let nl = Netlink::connect().context("opening netlink")?;
-    let (tun, _idx) = bring_up_interface(&nl, IFNAME, &cfg.interface)
+    let (tun, idx) = bring_up_interface(&nl, IFNAME, &cfg.interface)
         .await
         .context("bringing up tun interface")?;
-    info!(iface = IFNAME, addr = %cfg.interface.address, mtu = cfg.interface.mtu(), "interface up");
+    let mut mtu = cfg.interface.mtu();
+    if cfg.interface.mtu.is_none() {
+        mtu = mtu.min(mtu_of_default_route());
+        nl.set_up_mtu(idx, mtu)
+            .await
+            .context("setting the tunnel MTU")?;
+    }
+    info!(iface = IFNAME, addr = %cfg.interface.address, mtu, "interface up");
 
     // Full-tunnel egress: forwarding + relaxed rp_filter + masquerade.
     let mut nat_egress: Option<String> = None;
@@ -464,6 +471,19 @@ async fn run(config_path: PathBuf) -> Result<()> {
     }
     // TUN device is dropped here, removing the interface and its routes.
     Ok(())
+}
+
+/// The tunnel MTU that fits the link of the default route, also for clients over IPv6. A server
+/// does not know the whole path to a client. If a path is smaller than this link, set `mtu`.
+fn mtu_of_default_route() -> u32 {
+    let link = netlink::default_route()
+        .ok()
+        .flatten()
+        .and_then(|(gateway, _)| oxide_net_linux::path_mtu((gateway, 9).into()).ok());
+    match link {
+        Some(link) => InterfaceConfig::mtu_for_link(link, true),
+        None => InterfaceConfig::DEFAULT_MTU,
+    }
 }
 
 /// The post-quantum private seed, to decapsulate each device's ciphertext into its PSK. A bad seed
