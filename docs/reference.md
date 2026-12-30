@@ -33,7 +33,7 @@ Do these checks before you upgrade:
 |---------|--------------|-------|
 | Full tunnel | IPv4 goes to the server, which applies NAT. A client can use the internet and the DNS service of the server. It cannot use the private networks of the server, its other services, or other clients (`[nat] allow` and `client_to_client` permit them). | The control plane gives only IPv4 addresses. The client makes the IPv6 default route unreachable, so IPv6 does not go around the tunnel. Networks on the local link stay direct. |
 | Kill switch (`--kill-switch`) | An nftables rule set drops all other IPv4 and IPv6 traffic that the host sends or routes (containers, virtual machines behind NAT). It is active before the first request and across each reconnect, server change, error and crash. | Off by default. Without it, traffic uses the normal route during a reconnect. The first DNS lookup of the control plane occurs before it starts. DHCP and ARP are not blocked. A virtual machine on a bridge with the physical network does not go through the rules. While the switch is active, networks behind the host cannot reach each other through the host. |
-| Reconnect | A new server after a lost link, with backoff. The client chooses the lowest load, and then the shortest delay. With multihop the exit stays, and the client changes the entry. The device key can stay the same. | WireGuard needs up to 150 s to show that a link is dead. The delay is measured with a probe on the UDP port and with a TCP connect. A server with `obfs` or `quic` answers only the TCP connect, so a firewall that drops TCP hides its delay, and the first of the equal servers is used. The kill switch blocks the probes, with the same result. |
+| Reconnect | A new server after a lost link, with backoff. The client chooses the lowest load, and then the shortest delay. With multihop the exit stays, and the client changes the entry. The device key can stay the same. | WireGuard needs up to 150 s to show that a link is dead. The delay is measured with a probe on the UDP port and with a TCP connect. A server with `obfs` or `quic` answers only the TCP connect, so a firewall that drops TCP hides its delay, and the first of the equal servers is used. The kill switch blocks the probes, with the same result. The load comes before the delay, and it includes the device of this client. Thus one peer on a near server can move the client to a far server. |
 | Tunnel MTU | Without `mtu` or `--mtu`, the client sends probes of full-size packets to the server and uses the largest size that comes back, up to 1420. The server uses the MTU of the link of its default route, less 80. | If no probe comes back (an older server, kernel WireGuard, a mesh), the client uses 1380 or less. `mimic` and DAITA use the link of the client only. A DAITA cell does not fit a path of 1460 and fragments. The server does not measure the path to a client. |
 | DNS | A full tunnel always changes the resolver, through `systemd-resolved` or `/etc/resolv.conf`, to the DNS address of the server. | If the operator gives no DNS address, the client uses the tunnel address of the server. DNS fails if there is no resolver, but it does not leak. `--keep-system-dns` turns this off. A NetworkManager setup without `systemd-resolved` can put its own server back. |
 | Split tunnel | Include or exclude networks. | By address, not by application. Not with the kill switch. |
@@ -134,13 +134,20 @@ A test on virtual machines in Google Cloud (2026-12-29, commit `ff23b3e`, one TC
 gave 18 Mbit/s up and 48 Mbit/s down through Oxide, and 321 and 233 through kernel WireGuard. The
 main cause was the UDP receive buffer of 212 KB: bursts were lost, and TCP slowed down. The daemons
 now ask for 8 MiB. With `CAP_NET_ADMIN` the kernel gives it also above `net.core.rmem_max`. On the
-same machines, 8 MiB buffers gave 138 up and 168 down. That is still below kernel WireGuard, and the
-rest of the difference is not explained.
+same machines, 8 MiB buffers gave 138 up and 168 down.
+
+A second test (2026-12-29, commit `c9d6e5e`, median of three runs) found the next limit: the
+transmit queue of the TUN device, 500 packets on Linux, dropped bursts. The new program gave 131 up
+and 215 down on a path with a 65 ms round trip. With the queue set to 10000 by hand, it gave 317 and
+312, and kernel WireGuard gave 337 and 246. On a path with 229 ms, one stream gave only 84 and 85.
+Four streams gave 338 and 351. The probable limit there is the TCP window of the test hosts. The
+daemons on Linux now set the queue to 10000. This code has not been tested on real machines. On
+macOS and Windows the queue is not changed.
 
 `scripts/netns-wan-bench.sh` repeats the fault on one host: 32 ms delay in each direction,
 400 Mbit/s, an MTU of 1460, and both ends on one CPU core. The table gives medians in Mbit/s. The host had other load. The range for the old
 program shows two series of runs.
-The fix has not been tested again on real machines, so these figures do not predict that result.
+These figures do not predict the result on real machines.
 
 | One CPU core, simulated path | Up | Down |
 |------------------------------|---:|-----:|
