@@ -134,6 +134,10 @@ fn peer_groups(_stream: &UnixStream) -> io::Result<Vec<u32>> {
 mod tests {
     use super::*;
 
+    /// `bind` changes the umask of the whole process, so a directory that another test makes at
+    /// that moment gets no search permission. The tests that bind take this lock.
+    static UMASK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn only_root_the_agent_user_and_the_group_have_access() {
         assert!(may_control(0, &[0], 0, None));
@@ -152,6 +156,7 @@ mod tests {
     /// The group `oxide` can be made after the first start of the agent.
     #[tokio::test]
     async fn an_old_directory_gets_the_group_at_the_next_start() {
+        let _umask = UMASK.lock().await;
         use std::os::unix::fs::MetadataExt;
         let dir = std::env::temp_dir().join(format!("oxide-old-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -185,6 +190,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_socket_is_open_to_the_group_and_not_to_others() {
+        let _umask = UMASK.lock().await;
         let dir = std::env::temp_dir().join(format!("oxide-access-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let socket = dir.join("run/agent.sock");

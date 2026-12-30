@@ -31,9 +31,10 @@ const LEN_HDR: usize = 2;
 
 /// Total obfuscated-datagram sizes we pad up to. Many plaintext sizes map onto each
 /// bucket, forming an anonymity set. The top bucket (1472) keeps datagram + IPv4/UDP
-/// headers (28 bytes) at the 1500-byte path MTU. Packets larger than the top bucket
+/// headers (28 bytes) at the 1500-byte path MTU, and 1432 keeps them at 1460, the MTU of some
+/// cloud networks. The receiver reads the length, so it does not need the same list. Packets larger than the top bucket
 /// (only possible with a too-high tunnel MTU) are sent unpadded.
-const BUCKETS: [usize; 6] = [256, 512, 768, 1024, 1280, 1472];
+const BUCKETS: [usize; 7] = [256, 512, 768, 1024, 1280, 1432, 1472];
 
 /// Round `frame_len` up to the smallest bucket that fits, or leave it if it exceeds all.
 fn bucketed(frame_len: usize) -> usize {
@@ -120,6 +121,13 @@ mod tests {
         assert!(wrong.as_deref() != Some(&b"secret"[..]));
         // Random bytes: rejected.
         assert!(deobfuscate(&key, &[0u8; 8]).is_none());
+    }
+
+    /// A full packet of a 1380 tunnel MTU must not be padded above a 1460 path.
+    #[test]
+    fn a_full_packet_fits_a_path_of_1460() {
+        let framed = obfuscate(&[5u8; 32], &[0u8; 1380 + 32]);
+        assert!(framed.len() + 28 <= 1460, "{}", framed.len());
     }
 
     #[test]

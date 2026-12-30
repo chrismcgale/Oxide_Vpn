@@ -44,6 +44,8 @@ pub struct Peer {
     previous: Mutex<Option<(Arc<Peer>, Instant)>>,
     /// This peer's own session is confirmed by the far end.
     established: AtomicBool,
+    /// This end started the last handshake, so it renews the session first.
+    initiator: AtomicBool,
     /// The engine must send a handshake initiation. Without traffic on the new `Tunn`, boringtun
     /// does not start one.
     start_handshake: AtomicBool,
@@ -68,6 +70,7 @@ impl Peer {
             shaper: OnceLock::new(),
             previous: Mutex::new(None),
             established: AtomicBool::new(false),
+            initiator: AtomicBool::new(false),
             start_handshake: AtomicBool::new(false),
             earlier_bytes: Mutex::new((0, 0)),
         }
@@ -114,6 +117,37 @@ impl Peer {
     /// The far end answered on this peer's own session: a handshake response or data.
     pub fn set_established(&self) {
         self.established.store(true, Ordering::Release);
+    }
+
+    /// Record which end started the handshake that just occurred.
+    pub fn set_initiator(&self, initiator: bool) {
+        self.initiator.store(initiator, Ordering::Relaxed);
+    }
+
+    /// An initiation that renews the session, if this end must send one now.
+    ///
+    /// WireGuard renews a session when the initiator sends on a session that is `after` old, and
+    /// a keepalive is such a send. boringtun renews only after data. An idle tunnel then keeps
+    /// one session until it expires, and the age of the handshake no longer shows that the far
+    /// end answers. So do this for a peer with a persistent keepalive. The end that did not start
+    /// the session waits a little longer, so that two ends do not start at the same moment. It
+    /// cannot leave the work to the other end, which can have no keepalive (a server that started
+    /// a handshake after a lost packet).
+    pub fn renewal<'a>(&self, after: Duration, out: &'a mut [u8]) -> Option<&'a [u8]> {
+        let after = match self.initiator.load(Ordering::Relaxed) {
+            true => after,
+            false => after + after / 12,
+        };
+        let mut tunn = self.tunn.lock().unwrap();
+        tunn.persistent_keepalive()?;
+        if tunn.time_since_last_handshake()? < after {
+            return None;
+        }
+        // `Done` while an initiation is already on its way. boringtun sends it again.
+        match tunn.format_handshake_initiation(out, false) {
+            TunnResult::WriteToNetwork(d) => Some(d),
+            _ => None,
+        }
     }
 
     /// Forget the previous peer, and its session keys, when its time is over.

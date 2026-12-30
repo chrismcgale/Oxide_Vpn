@@ -15,6 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures::TryStreamExt;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use rtnetlink::packet_route::link::LinkAttribute;
 use rtnetlink::packet_route::route::{RouteMessage, RouteProtocol, RouteScope, RouteType};
 use rtnetlink::{new_connection, Handle, LinkUnspec, RouteMessageBuilder};
 
@@ -71,6 +72,19 @@ impl Netlink {
         self.handle
             .link()
             .set(LinkUnspec::new_with_index(index).up().mtu(mtu).build())
+            .execute()
+            .await
+            .map_err(to_io)
+    }
+
+    /// Set the number of packets that can wait to leave through an interface.
+    pub async fn set_tx_queue_len(&self, index: u32, packets: u32) -> io::Result<()> {
+        let message = LinkUnspec::new_with_index(index)
+            .append_extra_attribute(LinkAttribute::TxQueueLen(packets))
+            .build();
+        self.handle
+            .link()
+            .set(message)
             .execute()
             .await
             .map_err(to_io)

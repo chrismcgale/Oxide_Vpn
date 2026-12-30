@@ -37,7 +37,8 @@ delays to the servers are simulated.*
 
 **Use and operation**
 
-- Automatic server selection by load and delay, and automatic reconnect.
+- Automatic server selection by load and delay, automatic reconnect, and a tunnel MTU that the
+  client measures.
 - Split tunnel by network address, and a mesh between your own devices.
 - A CLI, a terminal UI, and a privileged agent so that the UI needs no root.
 - A control plane with an admin API, Prometheus metrics, and SQLite or Postgres.
@@ -156,7 +157,8 @@ throughput table and the code layout.
   unreachable. Networks on the local link stay direct.
 - **Reconnect time.** WireGuard needs up to 150 s to show that an active link is dead.
 - **Speed.** On one host, `plain` gave 2.9 Gbit/s and kernel WireGuard 4.6 Gbit/s (median of five
-  runs, [conditions](docs/reference.md#performance)). DAITA gave 2.2 Mbit/s.
+  runs, [conditions](docs/reference.md#performance)). DAITA gave 2.2 Mbit/s. A first test between real
+  machines was much slower; a second test there led to [one more correction, which is not tested there](docs/reference.md#a-long-path).
 - **Disk-write filter.** The optional server filter has known gaps and does not contain a
   compromised server.
 - **Build manifests.** A signed manifest does not prove what a server runs, and no client checks it.

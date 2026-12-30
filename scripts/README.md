@@ -21,6 +21,7 @@ Oxide has two levels of test. Neither level is a security audit.
 | `netns-ipv6-test.sh` | WireGuard runs over an IPv6 underlay. |
 | `netns-rekey-test.sh` | The post-quantum key changes on a live tunnel, with a 2 s server poll. |
 | `netns-interop-test.sh` | Oxide connects to Linux kernel WireGuard, in both directions. |
+| `netns-path-test.sh` | A firewall drops TCP and the client still chooses the nearer server. The default MTU fits a path of 1460 with no fragments. An idle tunnel stays up. A stopped server is left. Approximately 9 minutes. |
 
 Run one script at a time, because the scripts share namespace names:
 
@@ -50,6 +51,9 @@ sudo bash scripts/netns-bench.sh
 
 The script header gives the method and the options. The [reference](../docs/reference.md) has the
 results and their conditions.
+
+`netns-wan-bench.sh` measures one TCP stream across a simulated long path, with no root. Its header
+gives the command and the options.
 
 ## README figures
 

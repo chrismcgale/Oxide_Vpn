@@ -20,4 +20,4 @@ pub use netlink::Netlink;
 pub use setup::bring_up_interface;
 pub use signal::shutdown_signal;
 pub use tun::TunDevice;
-pub use udp::bind_dual_stack;
+pub use udp::{bind_dual_stack, dont_fragment, path_mtu};

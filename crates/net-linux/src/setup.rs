@@ -9,6 +9,11 @@ use oxide_common::InterfaceConfig;
 use crate::netlink::Netlink;
 use crate::tun::TunDevice;
 
+/// The transmit queue of the tunnel interface, in packets. A TUN device has 500 by default. On a
+/// path with a long delay, TCP sends bursts that are larger. The kernel drops the rest, and the
+/// upload stays slow.
+const TX_QUEUE_LEN: u32 = 10_000;
+
 /// Create the tunnel interface `name`, apply address(es)/MTU from `iface`, bring it up.
 /// Returns the device plus its link index (for subsequent route operations).
 pub async fn bring_up_interface(
@@ -22,6 +27,7 @@ pub async fn bring_up_interface(
     if let Some(addr6) = iface.address6 {
         nl.add_address(index, addr6).await?;
     }
+    nl.set_tx_queue_len(index, TX_QUEUE_LEN).await?;
     nl.set_up_mtu(index, iface.mtu()).await?;
     Ok((dev, index))
 }

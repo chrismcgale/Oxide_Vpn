@@ -13,9 +13,20 @@
 
 #[cfg(target_os = "linux")]
 pub use oxide_net_linux::{
-    bind_dual_stack, bring_up_interface, dns, killswitch, netlink, shutdown_signal, Netlink,
-    TunDevice,
+    bind_dual_stack, bring_up_interface, dns, dont_fragment, killswitch, netlink, path_mtu,
+    shutdown_signal, Netlink, TunDevice,
 };
+
+/// The other backends do not measure the path, so the client keeps a safe tunnel MTU.
+#[cfg(not(target_os = "linux"))]
+pub fn path_mtu(_dest: std::net::SocketAddr) -> std::io::Result<u32> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn dont_fragment(_sock: &std::net::UdpSocket) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(target_os = "macos")]
 pub use oxide_net_macos::{

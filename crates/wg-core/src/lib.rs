@@ -13,6 +13,7 @@ pub mod decoy;
 pub mod engine;
 pub mod mimic;
 pub mod peer;
+pub mod probe;
 pub mod router;
 pub mod table;
 pub mod transport;

@@ -39,6 +39,7 @@ use oxide_common::{PublicKey, SecretKey, TunQueue};
 
 use crate::daita::Daita;
 use crate::peer::Peer;
+use crate::probe;
 use crate::table::{PeerId, PeerTable};
 use crate::transport::Transport;
 use oxide_daita::machine::Machine;
@@ -50,6 +51,9 @@ const MAX_PKT: usize = 2048;
 /// Timer granularity. WireGuard's timers have second-level resolution; 250 ms keeps
 /// handshake retransmit and keepalive latency low without busy-spinning.
 const TIMER_TICK: Duration = Duration::from_millis(250);
+
+/// The age at which the initiator renews a session (WireGuard's `REKEY_AFTER_TIME`).
+const REKEY_AFTER: Duration = Duration::from_secs(120);
 
 /// Parameters describing one peer, mapped from config by the caller.
 #[derive(Clone)]
@@ -74,6 +78,9 @@ pub const MAX_MTU: usize = MAX_PKT - WG_OVERHEAD;
 /// Handshake messages each second before cookies are necessary, for an engine that is not a
 /// server.
 const DEFAULT_HANDSHAKE_LIMIT: u64 = 100;
+
+/// Probes that are examined each second. A client sends approximately 20 to each server.
+const PROBE_LIMIT: u64 = 500;
 
 impl PeerParams {
     /// Build engine peer parameters from a parsed config peer.
@@ -106,6 +113,13 @@ struct Shared<T: TunQueue> {
     /// cover traffic), and inbound cover cells are dropped before boringtun. See
     /// [`crate::daita`].
     daita: Option<Arc<Daita>>,
+    /// [`REKEY_AFTER`], except in a test.
+    rekey_after: Duration,
+    /// Probes in the current second. The task that resets it must not hold `Shared`, which has
+    /// the TUN device: it can outlive a `run` that is cancelled early.
+    probes: Arc<AtomicU64>,
+    /// Only a server answers probes.
+    answer_probes: bool,
 }
 
 pub struct Engine<T: TunQueue> {
@@ -234,7 +248,11 @@ impl<T: TunQueue> Engine<T> {
         handshake_limit: u64,
     ) -> Self {
         let table = PeerTable::new(private_static(private_key), handshake_limit);
-        Self::from_table(table, peers, transport, tun)
+        let mut engine = Self::from_table(table, peers, transport, tun);
+        Arc::get_mut(&mut engine.shared)
+            .expect("a new engine has one owner")
+            .answer_probes = true;
+        engine
     }
 
     fn from_table(
@@ -256,6 +274,9 @@ impl<T: TunQueue> Engine<T> {
                 daita_tx_cover: AtomicU64::new(0),
                 daita_rx_cover_dropped: AtomicU64::new(0),
                 daita: None,
+                rekey_after: REKEY_AFTER,
+                probes: Arc::default(),
+                answer_probes: false,
             }),
         }
     }
@@ -270,6 +291,15 @@ impl<T: TunQueue> Engine<T> {
         Arc::get_mut(&mut self.shared)
             .expect("with_daita must be called before handle()/run()")
             .daita = Some(Arc::new(daita));
+        self
+    }
+
+    /// Renew sessions at a different age, so that a test does not wait two minutes. Call it
+    /// before [`Self::handle`] and [`Self::run`].
+    pub fn with_rekey_after(mut self, age: Duration) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("with_rekey_after must be called before handle()/run()")
+            .rekey_after = age;
         self
     }
 
@@ -293,12 +323,14 @@ impl<T: TunQueue> Engine<T> {
 
         // The handshake limit is for one second.
         let limiter = shared.table.read().unwrap().rate_limiter();
+        let probes = shared.probes.clone();
         aborts.push(
             tokio::spawn(async move {
                 let mut tick = interval(Duration::from_secs(1));
                 loop {
                     tick.tick().await;
                     limiter.reset_count();
+                    probes.store(0, Ordering::Relaxed);
                 }
             })
             .abort_handle(),
@@ -542,6 +574,21 @@ impl<T: TunQueue> Engine<T> {
     /// with a valid key changes the endpoint of its peer. boringtun reports success also for an
     /// empty datagram and for a cookie, and those must not.
     async fn handle_incoming(shared: &Arc<Shared<T>>, datagram: Vec<u8>, src: SocketAddr) {
+        // Longer than an initiation, with its type: a probe, or junk.
+        if datagram.len() >= probe::MIN_PROBE_LEN && datagram[..4] == [1, 0, 0, 0] {
+            if shared.answer_probes {
+                let budget = || shared.probes.fetch_add(1, Ordering::Relaxed) < PROBE_LIMIT;
+                let answer = shared
+                    .table
+                    .read()
+                    .unwrap()
+                    .answer_probe(src.ip(), &datagram, budget);
+                if let Some(answer) = answer {
+                    Self::send_unshaped(shared, &answer, src).await;
+                }
+            }
+            return;
+        }
         let limiter = shared.table.read().unwrap().rate_limiter();
         let mut cookie = [0u8; COOKIE_REPLY_LEN];
         // Checks the length, the type and the first MAC, and counts a handshake message once.
@@ -572,6 +619,11 @@ impl<T: TunQueue> Engine<T> {
         else {
             return;
         };
+        match packet {
+            Packet::HandshakeResponse(_) => peer.set_initiator(true),
+            Packet::HandshakeInit(_) => peer.set_initiator(false),
+            _ => {}
+        }
         match packet {
             // A cookie comes from a person who knows the server's public key, which is not a
             // secret.
@@ -703,6 +755,11 @@ impl<T: TunQueue> Engine<T> {
                         _ => None,
                     }
                 };
+                let datagram = datagram.or_else(|| {
+                    let mut buf = [0u8; MAX_PKT];
+                    let renewal = peer.renewal(shared.rekey_after, &mut buf);
+                    renewal.map(<[u8]>::to_vec)
+                });
                 if let Some(d) = datagram {
                     if let Some(ep) = peer.endpoint() {
                         let _ = Self::send_egress(&shared, &peer, d, ep).await;
