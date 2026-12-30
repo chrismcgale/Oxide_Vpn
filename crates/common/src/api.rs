@@ -31,6 +31,10 @@ pub struct CreateAccountResponse {
     pub account_number: String,
 }
 
+/// The header in which a client names its own device when it lists the servers: the public key,
+/// base64. The control plane then leaves that device out of the load.
+pub const DEVICE_HEADER: &str = "x-oxide-device";
+
 /// A VPN server as advertised to clients, with location and live load for selection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerInfo {

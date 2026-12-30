@@ -122,7 +122,10 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
     // re-encapsulate. `None` for multihop (rekey targets single-hop in v1).
     let mut entry_used = None;
     let (reg, psk, server_id, exit_id, pq_public_key) = if let Some(exit_id) = &req.exit {
-        let servers = cc.list_servers(&account).await.context("listing servers")?;
+        let servers = cc
+            .list_servers_for_device(&account, &device_pub)
+            .await
+            .context("listing servers")?;
         let entry_id = match &req.entry {
             Some(e) => e.clone(),
             None => pick_entry(&servers, exit_id, req).await?,
@@ -159,7 +162,10 @@ pub async fn resolve_connection(req: &ConnectRequest) -> Result<Resolved> {
                 .with_context(|| format!("no such server: {id}"))?,
             // The control plane does not know the delay to a server, so choose here.
             None => {
-                let servers = cc.list_servers(&account).await.context("listing servers")?;
+                let servers = cc
+                    .list_servers_for_device(&account, &device_pub)
+                    .await
+                    .context("listing servers")?;
                 let tied = reconnect::least_loaded(
                     &servers,
                     req.country.as_deref(),

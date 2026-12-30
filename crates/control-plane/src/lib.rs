@@ -39,7 +39,7 @@ use oxide_common::api::{
     MeshRegisterRequest, MeshRegisterResponse, MultihopRegisterRequest, PeerEntry,
     PeerListResponse, RegisterDeviceRequest, RegisterDeviceResponse, RelayEntry, RelayListResponse,
     RemoveDevicesRequest, RemoveDevicesResponse, RenewDeviceRequest, RotateTokenResponse,
-    ServerConnection, ServerInfo, ServerListResponse, VersionResponse, API_VERSION,
+    ServerConnection, ServerInfo, ServerListResponse, VersionResponse, API_VERSION, DEVICE_HEADER,
 };
 use oxide_common::{PublicKey, SecretKey, TransportKind};
 
@@ -573,9 +573,37 @@ async fn list_servers(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ServerListResponse>> {
-    auth_account(&state, &headers).await?;
-    let servers = load_servers(&state).await?;
+    let account = auth_account(&state, &headers).await?;
+    let mut servers = load_servers(&state).await?;
+    if let Some(device) = headers.get(DEVICE_HEADER).and_then(|v| v.to_str().ok()) {
+        discount_device(&state, &account, device, &mut servers).await?;
+    }
     Ok(Json(ServerListResponse { servers }))
+}
+
+/// Take the caller's own device out of the load of its server. The heartbeat gives only a count,
+/// so a device that has no session makes its server look one peer lighter. Only a device of this
+/// account counts.
+async fn discount_device(
+    state: &AppState,
+    account: &str,
+    device: &str,
+    servers: &mut [ServerInfo],
+) -> ApiResult<()> {
+    let row = state
+        .pool
+        .fetch_optional(
+            "SELECT server_id FROM devices WHERE account_number = ? AND public_key = ?",
+            &[Val::from(account), Val::from(device)],
+        )
+        .await?;
+    if let Some(row) = row {
+        let id = row.text("server_id");
+        for server in servers.iter_mut().filter(|s| s.id == id) {
+            server.active_peers = server.active_peers.saturating_sub(1);
+        }
+    }
+    Ok(())
 }
 
 // GET /v1/servers/best?country=..&city=..
