@@ -1420,3 +1420,68 @@ async fn a_bad_row_does_not_hide_the_other_servers() {
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].id, "good");
 }
+
+/// The device of the caller must not count against the server that it is on. Else one user alone
+/// moves from the near server to the far one at the next connection.
+#[tokio::test]
+async fn the_own_device_is_not_load() {
+    let pool = db::connect(&temp_db_path()).await.unwrap();
+    let mut tokens = std::collections::HashMap::new();
+    for (id, cidr) in [("near", "10.8.0.0/24"), ("far", "10.9.0.0/24")] {
+        let public_key = public_from_secret(&generate_secret()).to_base64();
+        let token = add_server(
+            &pool,
+            NewServer {
+                id,
+                public_key: &public_key,
+                endpoint: "203.0.113.1:51820",
+                cidr: cidr.parse().unwrap(),
+                country: None,
+                city: None,
+                capacity: 100,
+                dns: None,
+                obfuscation_key: None,
+                pq_public_key: None,
+                transport: None,
+                daita: false,
+            },
+        )
+        .await
+        .unwrap();
+        tokens.insert(id, token);
+    }
+    let state = AppState::new(pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+    let cc = ControlClient::new(&format!("http://{addr}"));
+    let account = cc.create_account().await.unwrap();
+
+    let device = public_from_secret(&generate_secret());
+    cc.register_device(&account, device, "near", None)
+        .await
+        .unwrap();
+    cc.heartbeat("near", &tokens["near"], &hb(1, 0, 0))
+        .await
+        .unwrap();
+    cc.heartbeat("far", &tokens["far"], &hb(0, 0, 0))
+        .await
+        .unwrap();
+
+    let load = |servers: Vec<oxide_common::api::ServerInfo>| -> Vec<(String, u32)> {
+        servers
+            .into_iter()
+            .map(|s| (s.id, s.active_peers))
+            .collect()
+    };
+    let own = cc.list_servers_for_device(&account, &device).await.unwrap();
+    assert_eq!(load(own), [("far".into(), 0), ("near".into(), 0)]);
+
+    // The peer still counts for all others, also for a caller that names a device of another
+    // account.
+    let other = cc.create_account().await.unwrap();
+    let theirs = cc.list_servers_for_device(&other, &device).await.unwrap();
+    assert_eq!(load(theirs), [("far".into(), 0), ("near".into(), 1)]);
+    let plain = cc.list_servers(&account).await.unwrap();
+    assert_eq!(load(plain), [("far".into(), 0), ("near".into(), 1)]);
+}

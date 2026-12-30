@@ -15,7 +15,7 @@ use oxide_common::api::{
     MeshRegisterRequest, MeshRegisterResponse, MultihopRegisterRequest, PeerEntry,
     PeerListResponse, RegisterDeviceRequest, RegisterDeviceResponse, RelayEntry, RelayListResponse,
     RemoveDevicesRequest, RemoveDevicesResponse, RenewDeviceRequest, RotateTokenResponse,
-    ServerInfo, ServerListResponse, VersionResponse, API_VERSION,
+    ServerInfo, ServerListResponse, VersionResponse, API_VERSION, DEVICE_HEADER,
 };
 use oxide_common::PublicKey;
 
@@ -83,13 +83,26 @@ impl ControlClient {
 
     /// List available servers (authenticated with the account number).
     pub async fn list_servers(&self, account: &str) -> Result<Vec<ServerInfo>> {
-        let resp = self
-            .http
-            .get(self.url("/v1/servers"))
-            .bearer_auth(account)
-            .send()
-            .await
-            .context("GET /v1/servers")?;
+        self.servers(account, None).await
+    }
+
+    /// The list from which a device chooses its server: the load does not count the device
+    /// itself. Without this, one peer on the near server makes the far one look better. An old
+    /// control plane ignores the name of the device.
+    pub async fn list_servers_for_device(
+        &self,
+        account: &str,
+        device: &PublicKey,
+    ) -> Result<Vec<ServerInfo>> {
+        self.servers(account, Some(device)).await
+    }
+
+    async fn servers(&self, account: &str, device: Option<&PublicKey>) -> Result<Vec<ServerInfo>> {
+        let mut request = self.http.get(self.url("/v1/servers")).bearer_auth(account);
+        if let Some(device) = device {
+            request = request.header(DEVICE_HEADER, device.to_base64());
+        }
+        let resp = request.send().await.context("GET /v1/servers")?;
         let resp = check(resp).await?;
         let body: ServerListResponse = resp.json().await?;
         Ok(body.servers)
