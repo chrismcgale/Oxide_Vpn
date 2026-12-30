@@ -18,6 +18,9 @@ Do these checks before you upgrade:
   server with a private address on a different host must be in `allow`.
 - **Server endpoints.** `add-server` refuses a name. Read the warnings of the first `serve` start:
   it lists old servers that clients cannot use.
+- **MTU.** Remove `mtu = 1420` from old configuration files, or the daemons do not measure. Upgrade
+  the servers first. A client cannot measure the path to an old server and uses 1380.
+- **Firewall.** A probe uses only the UDP port of the server. No new rule is necessary.
 - **Mesh.** Upgrade the mesh clients less than 30 days after you upgrade the control plane. An old
   client does not renew its device, and the device then goes away.
 - **Agent.** Its socket is for root and the group `oxide`.
@@ -30,7 +33,8 @@ Do these checks before you upgrade:
 |---------|--------------|-------|
 | Full tunnel | IPv4 goes to the server, which applies NAT. A client can use the internet and the DNS service of the server. It cannot use the private networks of the server, its other services, or other clients (`[nat] allow` and `client_to_client` permit them). | The control plane gives only IPv4 addresses. The client makes the IPv6 default route unreachable, so IPv6 does not go around the tunnel. Networks on the local link stay direct. |
 | Kill switch (`--kill-switch`) | An nftables rule set drops all other IPv4 and IPv6 traffic that the host sends or routes (containers, virtual machines behind NAT). It is active before the first request and across each reconnect, server change, error and crash. | Off by default. Without it, traffic uses the normal route during a reconnect. The first DNS lookup of the control plane occurs before it starts. DHCP and ARP are not blocked. A virtual machine on a bridge with the physical network does not go through the rules. While the switch is active, networks behind the host cannot reach each other through the host. |
-| Reconnect | A new server after a lost link, with backoff. The client chooses the lowest load, and then the shortest delay. With multihop the exit stays, and the client changes the entry. The device key can stay the same. | WireGuard needs up to 150 s to show that an active link is dead. The kill switch blocks the delay probes, so with it the first of the equal servers is used. |
+| Reconnect | A new server after a lost link, with backoff. The client chooses the lowest load, and then the shortest delay. With multihop the exit stays, and the client changes the entry. The device key can stay the same. | WireGuard needs up to 150 s to show that a link is dead. The delay is measured with a probe on the UDP port and with a TCP connect. A server with `obfs` or `quic` answers only the TCP connect, so a firewall that drops TCP hides its delay, and the first of the equal servers is used. The kill switch blocks the probes, with the same result. |
+| Tunnel MTU | Without `mtu` or `--mtu`, the client sends probes of full-size packets to the server and uses the largest size that comes back, up to 1420. The server uses the MTU of the link of its default route, less 80. | If no probe comes back (an older server, kernel WireGuard, a mesh), the client uses 1380 or less. `mimic` and DAITA use the link of the client only. A DAITA cell does not fit a path of 1460 and fragments. The server does not measure the path to a client. |
 | DNS | A full tunnel always changes the resolver, through `systemd-resolved` or `/etc/resolv.conf`, to the DNS address of the server. | If the operator gives no DNS address, the client uses the tunnel address of the server. DNS fails if there is no resolver, but it does not leak. `--keep-system-dns` turns this off. A NetworkManager setup without `systemd-resolved` can put its own server back. |
 | Split tunnel | Include or exclude networks. | By address, not by application. Not with the kill switch. |
 
@@ -107,6 +111,23 @@ sender. Thus the numbers compare the transports. They do not predict the speed o
 | `obfs` (obfuscated UDP) | 2.4 Gbit/s | 2.3 to 2.4 | 0.40 ms |
 | `quic` (QUIC-like headers) | 1.9 Gbit/s | 1.7 to 1.9 | 0.44 ms |
 | `daita` (constant-rate cells) | 2.2 Mbit/s | 2.2 to 2.2 | 7.5 ms |
+
+### A long path
+
+A test on virtual machines in Google Cloud (2026-12-29, commit `ff23b3e`, one TCP stream, one run)
+gave 18 Mbit/s up and 48 Mbit/s down through Oxide, and 321 and 233 through kernel WireGuard. The
+cause was the UDP receive buffer of 212 KB: bursts were lost, and TCP slowed down. The daemons now
+ask for 8 MiB. With `CAP_NET_ADMIN` the kernel gives it also above `net.core.rmem_max`.
+
+`scripts/netns-wan-bench.sh` repeats the fault on one host: 32 ms delay in each direction,
+400 Mbit/s, an MTU of 1460, and both ends on one CPU core. The table gives the median in Mbit/s.
+The fix has not been tested again on real machines, so these figures do not predict that result.
+
+| One CPU core, simulated path | Up | Down |
+|------------------------------|---:|-----:|
+| Kernel WireGuard | @KUP@ | @KDOWN@ |
+| `plain` before the change | @BUP@ | @BDOWN@ |
+| `plain` with the change | @AUP@ | @ADOWN@ |
 
 ![Size and time of each packet on the wire, for five cases with the same traffic](figures/wire_time.svg)
 

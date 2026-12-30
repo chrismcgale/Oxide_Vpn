@@ -115,8 +115,9 @@ struct Shared<T: TunQueue> {
     daita: Option<Arc<Daita>>,
     /// [`REKEY_AFTER`], except in a test.
     rekey_after: Duration,
-    /// Probes in the current second.
-    probes: AtomicU64,
+    /// Probes in the current second. The task that resets it must not hold `Shared`, which has
+    /// the TUN device: it can outlive a `run` that is cancelled early.
+    probes: Arc<AtomicU64>,
     /// Only a server answers probes.
     answer_probes: bool,
 }
@@ -274,7 +275,7 @@ impl<T: TunQueue> Engine<T> {
                 daita_rx_cover_dropped: AtomicU64::new(0),
                 daita: None,
                 rekey_after: REKEY_AFTER,
-                probes: AtomicU64::new(0),
+                probes: Arc::default(),
                 answer_probes: false,
             }),
         }
@@ -322,14 +323,14 @@ impl<T: TunQueue> Engine<T> {
 
         // The handshake limit is for one second.
         let limiter = shared.table.read().unwrap().rate_limiter();
-        let probes = shared.clone();
+        let probes = shared.probes.clone();
         aborts.push(
             tokio::spawn(async move {
                 let mut tick = interval(Duration::from_secs(1));
                 loop {
                     tick.tick().await;
                     limiter.reset_count();
-                    probes.probes.store(0, Ordering::Relaxed);
+                    probes.store(0, Ordering::Relaxed);
                 }
             })
             .abort_handle(),
@@ -575,12 +576,13 @@ impl<T: TunQueue> Engine<T> {
     async fn handle_incoming(shared: &Arc<Shared<T>>, datagram: Vec<u8>, src: SocketAddr) {
         // Longer than an initiation, with its type: a probe, or junk.
         if datagram.len() >= probe::MIN_PROBE_LEN && datagram[..4] == [1, 0, 0, 0] {
-            if shared.answer_probes && shared.probes.fetch_add(1, Ordering::Relaxed) < PROBE_LIMIT {
+            if shared.answer_probes {
+                let budget = || shared.probes.fetch_add(1, Ordering::Relaxed) < PROBE_LIMIT;
                 let answer = shared
                     .table
                     .read()
                     .unwrap()
-                    .answer_probe(src.ip(), &datagram);
+                    .answer_probe(src.ip(), &datagram, budget);
                 if let Some(answer) = answer {
                     Self::send_unshaped(shared, &answer, src).await;
                 }

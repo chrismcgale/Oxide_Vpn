@@ -44,7 +44,7 @@ pub struct Peer {
     previous: Mutex<Option<(Arc<Peer>, Instant)>>,
     /// This peer's own session is confirmed by the far end.
     established: AtomicBool,
-    /// This end started the last handshake, so it is the end that renews the session.
+    /// This end started the last handshake, so it renews the session first.
     initiator: AtomicBool,
     /// The engine must send a handshake initiation. Without traffic on the new `Tunn`, boringtun
     /// does not start one.
@@ -129,11 +129,15 @@ impl Peer {
     /// WireGuard renews a session when the initiator sends on a session that is `after` old, and
     /// a keepalive is such a send. boringtun renews only after data. An idle tunnel then keeps
     /// one session until it expires, and the age of the handshake no longer shows that the far
-    /// end answers. So do this for a peer with a persistent keepalive.
+    /// end answers. So do this for a peer with a persistent keepalive. The end that did not start
+    /// the session waits a little longer, so that two ends do not start at the same moment. It
+    /// cannot leave the work to the other end, which can have no keepalive (a server that started
+    /// a handshake after a lost packet).
     pub fn renewal<'a>(&self, after: Duration, out: &'a mut [u8]) -> Option<&'a [u8]> {
-        if !self.initiator.load(Ordering::Relaxed) {
-            return None;
-        }
+        let after = match self.initiator.load(Ordering::Relaxed) {
+            true => after,
+            false => after + after / 12,
+        };
         let mut tunn = self.tunn.lock().unwrap();
         tunn.persistent_keepalive()?;
         if tunn.time_since_last_handshake()? < after {

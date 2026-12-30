@@ -9,12 +9,13 @@ private_key = "SERVER_PRIVATE_KEY_BASE64"
 address = "10.8.0.1/24"
 # UDP port clients connect to.
 listen_port = 51820
-# Optional; defaults to 1420.
-mtu = 1420
+# Tunnel MTU. Without it, the server uses the link of its default route. Set it if a path to a
+# client is smaller than that link.
+# mtu = 1380
 # Stealth mode (censorship resistance): a shared 32-byte obfuscation key (base64).
 # When set, WireGuard traffic is wrapped so DPI can't fingerprint it. The client must
-# use the SAME key. Generate one with `oxide-serverd genkey`. Lower `mtu` (~1380) when
-# enabled, since obfuscation adds overhead.
+# use the SAME key. Generate one with `oxide-serverd genkey`. Obfuscation adds overhead,
+# so a `mtu` that you set must allow for it.
 # obfuscation_key = "BASE64_32_BYTE_KEY"
 # Wire transport selector (all stealth kinds need obfuscation_key, shared with the client):
 #   "plain" (default) · "obfs" (anti-DPI) · "quic" (QUIC-like headers, UDP)

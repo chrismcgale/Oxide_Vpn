@@ -71,7 +71,14 @@ impl PeerTable {
 
     /// The answer to a probe (see [`crate::probe`]), with the length of the probe. `None` if the
     /// datagram is not a probe for this server.
-    pub fn answer_probe(&self, src: IpAddr, datagram: &[u8]) -> Option<Vec<u8>> {
+    ///
+    /// `budget` limits the key operations. It is asked only for a sender that knows our key.
+    pub fn answer_probe(
+        &self,
+        src: IpAddr,
+        datagram: &[u8],
+        budget: impl FnOnce() -> bool,
+    ) -> Option<Vec<u8>> {
         let initiation = datagram.get(..probe::INITIATION_LEN)?;
         // Checks the first MAC, so only a sender that knows our public key gets more work.
         let mut reply = [0u8; 64];
@@ -81,6 +88,9 @@ impl PeerTable {
         let Err(TunnResult::WriteToNetwork(reply)) = result else {
             return None;
         };
+        if !budget() {
+            return None;
+        }
         let Packet::HandshakeInit(packet) = Tunn::parse_incoming_packet(initiation).ok()? else {
             return None;
         };

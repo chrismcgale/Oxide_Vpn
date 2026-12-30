@@ -1769,3 +1769,43 @@ async fn an_idle_tunnel_renews_its_session() {
     let age = status.stats().handshake_age_secs.expect("no handshake");
     assert!(age <= 3, "the session was not renewed: it is {age} s old");
 }
+
+/// The end with the keepalive can be the responder, for example after the server started a
+/// handshake because a packet was lost. It must still renew, because the other end does not.
+#[tokio::test]
+async fn an_idle_responder_with_a_keepalive_renews_its_session() {
+    let caller_priv = generate_secret();
+    let listener_priv = generate_secret();
+    let listener_udp = loopback().await;
+    let listener_addr = listener_udp.local_addr().unwrap();
+
+    let (tun, _inject, _capture) = MockTun::pair();
+    let listener = Engine::build(
+        &listener_priv,
+        vec![PeerParams {
+            persistent_keepalive: Some(1),
+            ..params(public_from_secret(&caller_priv), None, "10.8.0.2/32")
+        }],
+        Transport::plain(listener_udp),
+        tun,
+    )
+    .with_rekey_after(Duration::from_secs(2));
+    let (tun, _inject2, _capture2) = MockTun::pair();
+    let caller = Engine::build(
+        &caller_priv,
+        vec![params(
+            public_from_secret(&listener_priv),
+            Some(listener_addr),
+            "10.8.0.0/24",
+        )],
+        Transport::plain(loopback().await),
+        tun,
+    );
+    let status = listener.handle();
+    tokio::spawn(listener.run());
+    tokio::spawn(caller.run());
+
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let age = status.stats().handshake_age_secs.expect("no handshake");
+    assert!(age <= 3, "the session was not renewed: it is {age} s old");
+}

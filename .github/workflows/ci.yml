@@ -96,6 +96,7 @@ jobs:
           - netns-rekey-test
           - netns-interop-test
           - netns-leak-test
+          - netns-path-test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -511,14 +511,6 @@ where
     info!(iface = IFNAME, addr = %iface.address, mtu = iface.mtu(), "interface up");
     // Only one process can have the interface, so all that is left is from a crashed client.
     host::recover(&nl).await?;
-    // Before any route changes, so that the probes take the path of the tunnel's own packets.
-    if let Some(mtu) = mtu::choose(iface, &peers).await {
-        nl.set_up_mtu(tun_idx, mtu)
-            .await
-            .context("setting the tunnel MTU")?;
-        info!(mtu, "tunnel MTU set for the path to the server");
-    }
-
     let mut state = HostState::default();
     let result = configure_and_run(
         &nl,
@@ -696,9 +688,20 @@ where
     if iface.daita && !kind.is_stealth() {
         anyhow::bail!("daita = true requires a stealth transport (obfs / quic / mimic)");
     }
+    tokio::pin!(stop);
+    // Here the route to the server and the kill switch are those of the tunnel's own packets.
+    let measured = tokio::select! {
+        _ = &mut stop => return Ok(TunnelOutcome::Disconnected),
+        mtu = mtu::choose(iface, &peers) => mtu,
+    };
+    if let Some(mtu) = measured {
+        nl.set_up_mtu(tun_idx, mtu)
+            .await
+            .context("setting the tunnel MTU")?;
+        info!(mtu, "tunnel MTU set for the path to the server");
+    }
     let key = iface.obfuscation_key.as_ref().map(|k| *k.as_bytes());
     let connect_limit = policy.map_or(TRANSPORT_CONNECT_TIMEOUT, |p| p.connect_timeout);
-    tokio::pin!(stop);
     let connected = tokio::select! {
         _ = &mut stop => return Ok(TunnelOutcome::Disconnected),
         r = tokio::time::timeout(

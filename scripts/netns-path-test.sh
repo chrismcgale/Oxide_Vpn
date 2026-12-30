@@ -106,9 +106,13 @@ M=$(mtu_of $CLI)
 echo "  tunnel MTU: client $M, server $(mtu_of $NEAR)"
 result "$([ "$M" -le 1400 ]; echo $?)" "the client MTU fits the path"
 result "$([ "$(mtu_of $NEAR)" -le 1400 ]; echo $?)" "the server MTU fits the path"
+# The largest packet that both ends send as one. Above that, the inner packet fragments in the
+# tunnel, and the counters cannot tell this from a fragment on the path.
+S=$(mtu_of $NEAR)
+[ "$M" -lt "$S" ] && S=$M
 before=$(fragments)
 ok=0
-ip netns exec $CLI ping -M do -s $((M - 28)) -c 3 -i 0.3 -W 2 -q 10.8.0.1 >"$DIR/ping" 2>&1 || ok=1
+ip netns exec $CLI ping -M do -s $((S - 28)) -c 3 -i 0.3 -W 2 -q 10.8.0.1 >"$DIR/ping" 2>&1 || ok=1
 grep -q ' 0% packet loss' "$DIR/ping" || ok=1
 result $ok "a full-size packet crosses the tunnel"
 after=$(fragments)
