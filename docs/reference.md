@@ -112,23 +112,6 @@ sender. Thus the numbers compare the transports. They do not predict the speed o
 | `quic` (QUIC-like headers) | 1.9 Gbit/s | 1.7 to 1.9 | 0.44 ms |
 | `daita` (constant-rate cells) | 2.2 Mbit/s | 2.2 to 2.2 | 7.5 ms |
 
-### A long path
-
-A test on virtual machines in Google Cloud (2026-12-29, commit `ff23b3e`, one TCP stream, one run)
-gave 18 Mbit/s up and 48 Mbit/s down through Oxide, and 321 and 233 through kernel WireGuard. The
-cause was the UDP receive buffer of 212 KB: bursts were lost, and TCP slowed down. The daemons now
-ask for 8 MiB. With `CAP_NET_ADMIN` the kernel gives it also above `net.core.rmem_max`.
-
-`scripts/netns-wan-bench.sh` repeats the fault on one host: 32 ms delay in each direction,
-400 Mbit/s, an MTU of 1460, and both ends on one CPU core. The table gives the median in Mbit/s.
-The fix has not been tested again on real machines, so these figures do not predict that result.
-
-| One CPU core, simulated path | Up | Down |
-|------------------------------|---:|-----:|
-| Kernel WireGuard | @KUP@ | @KDOWN@ |
-| `plain` before the change | @BUP@ | @BDOWN@ |
-| `plain` with the change | @AUP@ | @ADOWN@ |
-
 ![Size and time of each packet on the wire, for five cases with the same traffic](figures/wire_time.svg)
 
 *What an observer sees between the client and the server. The traffic is the same in all panels:
@@ -144,6 +127,26 @@ so each one also gives a fragment of 29 bytes. With DAITA all packets have one s
 DAITA is slow by design. It sends a fixed-size cell at a fixed rate, so the packet rate does not
 follow the traffic. The default rate is approximately 2.3 Mbit/s. A packet that waits
 more than 200 ms for a cell is dropped, so that a full tunnel does not add seconds of delay.
+
+### A long path
+
+A test on virtual machines in Google Cloud (2026-12-29, commit `ff23b3e`, one TCP stream, one run)
+gave 18 Mbit/s up and 48 Mbit/s down through Oxide, and 321 and 233 through kernel WireGuard. The
+main cause was the UDP receive buffer of 212 KB: bursts were lost, and TCP slowed down. The daemons
+now ask for 8 MiB. With `CAP_NET_ADMIN` the kernel gives it also above `net.core.rmem_max`. On the
+same machines, 8 MiB buffers gave 138 up and 168 down. That is still below kernel WireGuard, and the
+rest of the difference is not explained.
+
+`scripts/netns-wan-bench.sh` repeats the fault on one host: 32 ms delay in each direction,
+400 Mbit/s, an MTU of 1460, and both ends on one CPU core. The table gives medians in Mbit/s. The host had other load. The range for the old
+program shows two series of runs.
+The fix has not been tested again on real machines, so these figures do not predict that result.
+
+| One CPU core, simulated path | Up | Down |
+|------------------------------|---:|-----:|
+| Kernel WireGuard | 320 | 317 |
+| `plain` before the change | 45 to 250 | 33 to 192 |
+| `plain` with the change | 323 | 320 |
 
 ## Code layout
 

@@ -158,7 +158,7 @@ throughput table and the code layout.
 - **Reconnect time.** WireGuard needs up to 150 s to show that an active link is dead.
 - **Speed.** On one host, `plain` gave 2.9 Gbit/s and kernel WireGuard 4.6 Gbit/s (median of five
   runs, [conditions](docs/reference.md#performance)). DAITA gave 2.2 Mbit/s. A first test between real
-  machines was much slower; the cause is corrected but [not tested there again](docs/reference.md#a-long-path).
+  machines was much slower; the main cause is corrected, but it is [not tested there again](docs/reference.md#a-long-path).
 - **Disk-write filter.** The optional server filter has known gaps and does not contain a
   compromised server.
 - **Build manifests.** A signed manifest does not prove what a server runs, and no client checks it.
